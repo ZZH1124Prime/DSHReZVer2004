@@ -49,6 +49,7 @@ def render(mode):
             page=owner.rpc('page',dict(address=dict(kind='session',sessionId=row['sessionId']),maxMessages=1))
             assert not any(r['type']=='event' and r['event']['type']=='user/message' for r in page['records'])
     print('PASS',mode,'extra blank sessions',len(rooms)-1)
+provider_inputs=[]
 prompts=[]
 requests=[]
 import secrets
@@ -132,6 +133,19 @@ class Relay(http.server.BaseHTTPRequestHandler):
             return # the actual Host accepted this decision, then the response vanished
         if route=='/api/rez/mode':
             a=json.loads(payload)['payload']['args']
+            if a.get('action')=='append' and a.get('profile'):
+                secret=a['profile']['secret'].encode()
+                assert secret not in content
+                provider_inputs.append(secret)
+                if json.loads(content)['result']['value']['phase']=='applied':
+                    c=http.client.HTTPConnection('127.0.0.1',port,timeout=6)
+                    c.request('POST',route,payload,forward)
+                    repeated=json.loads(c.getresponse().read())['result']['value'];c.close()
+                    assert repeated=={'phase':'applied'}
+                    print('PASS repeated provider insert receipt, original settings unchanged',flush=True)
+            if a.get('action')=='book':
+                assert all(raw not in content for raw in provider_inputs)
+                assert not any(field in content for field in (b'apiKeyEnv',b'baseURL',b'secret',b'fixture.invalid'))
             if a.get('value')=='受控会话':
                 first=json.loads(content)['result']['value']
                 c=http.client.HTTPConnection('127.0.0.1',port,timeout=6)
@@ -256,6 +270,7 @@ try:
             p.stdin.write('done\n'+old_secret+'\n'+new_secret+'\n');p.stdin.flush()
     assert p.wait(timeout=12)==0
     for file in (td/'startup',td/'home/rez-private-permits.v1.json'):
+        assert all(raw not in file.read_bytes() for raw in provider_inputs)
         assert all(secret.encode() not in file.read_bytes() for secret in (old_secret,new_secret))
     print('PASS replay denied; no clear password in Host log or policy')
     assert len(prompts)==len(set(prompts))==6

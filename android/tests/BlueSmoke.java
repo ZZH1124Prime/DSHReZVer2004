@@ -33,6 +33,7 @@ final class BlueSmoke {
             check(!packet.contains(fake)&&!packet.contains("secret")&&!packet.contains("Z1")&&!packet.contains("tools"));
             check(packet.contains("手机问题")&&packet.contains(messages?"fixture/custom":"deepseek-flash")&&!packet.contains("reasoning_content"));
             JsonObject data=JsonParser.parseString(packet).getAsJsonObject();
+            check(messages?!data.has("thinking"):"enabled".equals(Host.text(Host.child(data,"thinking"),"type")));
             check(data.get("max_tokens").getAsInt()==(messages?72:8192));
             if(messages)check(data.getAsJsonArray("messages").size()==1);
             if(status==0)throw new SocketTimeoutException();
@@ -60,15 +61,10 @@ final class BlueSmoke {
                 check((messages?"https://example.invalid/service/v1/messages":"https://api.deepseek.com/chat/completions").equals(u.toString()));return new Model(u);
             }
         }:null);
-        int[] modes={0,0,0};
-        EyeActions gesture=new EyeActions(()->modes[0]++,()->modes[1]++,()->modes[2]++);
-        gesture.down();gesture.down();gesture.twice();gesture.single();
-        check(modes[0]==0&&modes[1]==1);gesture.down();gesture.hold();gesture.single();check(modes[0]==0&&modes[2]==1);
-        gesture.down();gesture.single();check(modes[0]==1);
         Host.State a=new Host.State(),b=new Host.State();a.sid=b.sid="same";a.bind(UUID.randomUUID().toString());b.bind(UUID.randomUUID().toString());
         check(!a.route(a.sid).equals(b.route(b.sid)));
         try{a.bind(b.hostId);throw new AssertionError();}catch(Host.Failure expected){}
-        System.out.println("PASS confirmed gesture callbacks, double tap zero takeover requests, hold, two hosts same session ID kept separate");
+        System.out.println("PASS two hosts same session ID kept separate");
         Blue.Config cfg=new Blue.Config();cfg.key=fake;
         List<Blue.Turn> history=new ArrayList<>();
         Blue.Turn t=new Blue.Turn("手机问题");status=200;
@@ -84,11 +80,14 @@ final class BlueSmoke {
         check(custom.model.equals("deepseek-v4-pro")&&custom.key.equals(fake));
         custom.configure(profile,"fixture/custom",fake);
         messages=true;
-        event="event: content_block_delta\ndata: "+Host.obj("type","content_block_delta","delta",Host.obj("type","text_delta","text","结果"))+"\n\n"+
+        event="data: "+Host.obj("type","content_block_start","content_block",Host.obj("type","thinking","thinking","公开"))+"\n\n"+
+            "data: "+Host.obj("type","content_block_delta","delta",Host.obj("type","thinking_delta","thinking","摘要"))+"\n\n"+
+            "data: "+Host.obj("type","content_block_delta","delta",Host.obj("type","signature_delta","signature","ignored"))+"\n\n"+
+            "event: content_block_delta\ndata: "+Host.obj("type","content_block_delta","delta",Host.obj("type","text_delta","text","结果"))+"\n\n"+
             "data: "+Host.obj("type","message_delta","delta",Host.obj("stop_reason","end_turn"))+"\n\n"+
             "data: "+Host.obj("type","message_stop")+"\n\n";
         Blue.Turn result=new Blue.Turn("手机问题");new Blue().chat(custom,history,result,r->{});
-        check(result.done&&"结果".equals(result.reply));
+        check(result.done&&"结果".equals(result.reply)&&"公开摘要".equals(result.summary));
         int prev=calls;
         result=new Blue.Turn("手机问题超出当前允许范围的输入长度");new Blue().chat(custom,history,result,r->{});
         check(calls==prev&&result.status.contains("上下文"));

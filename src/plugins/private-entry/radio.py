@@ -43,7 +43,7 @@ class Profile(dbus.service.Object):
             local.settimeout(3);local.connect(pipe);local.settimeout(None)
             remote.setblocking(True)
             self.drop(device)
-            if len(links)>=12:raise ValueError()
+            if len(links)>=spec['limits']['devices']:raise ValueError()
             links[device]=pair=(remote,local)
             for a,b in (pair,(local,remote)):
                 threading.Thread(target=pump,args=(device,pair,a,b),daemon=True).start()
@@ -73,7 +73,8 @@ if pipe!='-':
         print('BT-OK',flush=True)
         bus.watch_name_owner('org.bluez',lambda name:None if name==bluez else loop.quit())
     except Exception:
-        # Keep working LAN advertisements alive without a Bluetooth controller.
+        if len(sys.argv)==2:sys.exit(1)
+        # Legacy combined registration.
         if not bus.name_has_owner('org.bluez'):
             bus.watch_name_owner('org.bluez',lambda name:loop.quit() if name else None)
 if len(sys.argv)>2:
@@ -88,6 +89,7 @@ if len(sys.argv)>2:
         print('NSD-OK',flush=True)
         bus.watch_name_owner('org.freedesktop.Avahi',lambda name:None if name==avahi else loop.quit())
     except Exception:
+        if pipe=='-':sys.exit(1)
         if not bus.name_has_owner('org.freedesktop.Avahi'):
             bus.watch_name_owner('org.freedesktop.Avahi',lambda name:loop.quit() if name else None)
 GLib.io_add_watch(0,GLib.IO_HUP|GLib.IO_IN|GLib.IO_ERR,lambda *_:loop.quit())

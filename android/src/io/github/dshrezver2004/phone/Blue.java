@@ -31,15 +31,18 @@ final class Blue implements BlueProvider {
         boolean mayReuse(Provider old){
             return endpoint().equals(old.endpoint())||official()&&old.official();
         }
-        private boolean official(){return DEFAULT.equals(baseUrl)&&!messages()||MESSAGES.equals(baseUrl)&&messages();}
+        private boolean official(){return (DEFAULT.equals(baseUrl)||baseUrl.equals(DEFAULT+"/v1"))&&!messages()||(MESSAGES.equals(baseUrl)||baseUrl.equals(MESSAGES+"/v1"))&&messages();}
         private boolean label(String s){return s!=null&&s.length()<=80&&!s.trim().isEmpty()&&!s.matches("(?s).*[\\p{Cc}\\p{Cf}].*");}
-        void validate(String model)throws Failure{
-            if(id==null||!id.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")||!label(name))throw new Failure("请检查提供商 ID 和显示名称。");
-            if(!messages()&&!OPENAI.equals(protocol))throw new Failure("请选择 API 协议。");
+        void validateModel(String model)throws Failure{
             if(model==null||!model.matches("[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,191}")||modelName==null||!modelName.isEmpty()&&!label(modelName))
                 throw new Failure("请检查模型 ID 和显示名称。");
             if(contextWindow<128||contextWindow>16777216||maxTokens<=0||maxTokens>contextWindow-32)
                 throw new Failure("请为输入保留上下文空间，最大输出须为正数。");
+        }
+        void validate(String model)throws Failure{
+            if(id==null||!id.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")||!label(name))throw new Failure("请检查提供商 ID 和显示名称。");
+            if(!messages()&&!OPENAI.equals(protocol))throw new Failure("请选择 API 协议。");
+            validateModel(model);
             try{
                 URI uri=new URI(baseUrl);
                 if(baseUrl.length()>512||!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getRawUserInfo()!=null||
@@ -97,6 +100,10 @@ final class Blue implements BlueProvider {
         Turn(String input){question=input;}
     }
     interface Progress {void changed(Turn t);}
+    interface Connection {HttpsURLConnection open(URL url)throws IOException;}
+    private final Connection connection;
+    Blue(){this(url->(HttpsURLConnection)url.openConnection());}
+    Blue(Connection connection){this.connection=connection;}
     private volatile HttpsURLConnection current;
     private volatile boolean stopped;
     public void stop(){
@@ -136,7 +143,16 @@ final class Blue implements BlueProvider {
             messages.add(obj("role","assistant","content",t.reply));
         }
         messages.add(obj("role","user","content",turn.question));
-        return obj("model",cfg.model,"messages",messages,"stream",true,"max_tokens",cfg.provider.maxTokens).toString().getBytes(StandardCharsets.UTF_8);
+        JsonObject request=obj("model",cfg.model,"messages",messages,"stream",true,"max_tokens",cfg.provider.maxTokens);
+        // Opt in only for models documented to support this parameter.
+        // Other providers may still emit public reasoning events.
+        if(cfg.provider.official()&&Arrays.asList(MODELS).contains(cfg.model)){
+            JsonObject enabled=obj("type","enabled");
+            if(cfg.provider.messages()&&cfg.provider.maxTokens>=2048)
+                enabled.addProperty("budget_tokens",Math.min(8192,cfg.provider.maxTokens/2));
+            if(!cfg.provider.messages()||enabled.has("budget_tokens"))request.add("thinking",enabled);
+        }
+        return request.toString().getBytes(StandardCharsets.UTF_8);
     }
     // Bound a single SSE line before parsing or enlarging the transcript. A
     // malformed line must not erase preceding complete events in the same read.
@@ -180,12 +196,12 @@ final class Blue implements BlueProvider {
             byte[] body=payload(cfg,context,t);
             if(stopped)return;
             boolean anthropic=cfg.provider.messages();
-            c=(HttpsURLConnection)new URL(cfg.provider.endpoint()).openConnection();
+            c=connection.open(new URL(cfg.provider.endpoint()));
             current=c;
             c.setConnectTimeout(9000);c.setReadTimeout(45000);c.setUseCaches(false);
             c.setInstanceFollowRedirects(false);c.setRequestMethod("POST");c.setDoOutput(true);
             c.setFixedLengthStreamingMode(body.length);
-            c.setRequestProperty("Accept","text/event-stream");c.setRequestProperty("Content-Type","application/json");
+            c.setRequestProperty("User-Agent","DSHReZ");c.setRequestProperty("Accept","text/event-stream");c.setRequestProperty("Content-Type","application/json");
             if(anthropic){
                 c.setRequestProperty("x-api-key",cfg.key);
                 c.setRequestProperty("anthropic-version","2023-06-01");
@@ -220,10 +236,13 @@ final class Blue implements BlueProvider {
                         if("message_delta".equals(kind)){finish=text(child(chunk,"delta"),"stop_reason");continue;}
                         if("content_block_start".equals(kind)){
                             JsonObject block=child(chunk,"content_block");
-                            if("text".equals(text(block,"type")))content=text(block,"text");else continue;
+                            if("text".equals(text(block,"type")))content=text(block,"text");
+                            else if("thinking".equals(text(block,"type")))reason=text(block,"thinking");
+                            else continue;
                         }else if("content_block_delta".equals(kind)){
                             JsonObject delta=child(chunk,"delta");String type=text(delta,"type");
                             if("text_delta".equals(type))content=text(delta,"text");
+                            else if("thinking_delta".equals(type))reason=text(delta,"thinking");
                             else if("summary_text_delta".equals(type))reason=text(delta,"text");
                             else continue;
                         }else continue;

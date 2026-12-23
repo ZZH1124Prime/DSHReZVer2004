@@ -8,6 +8,7 @@ import java.util.*;
 
 /** rc.4 Web RPC for the owner's private-entry with password-v1 enrollment. No host token or model credentials. */
 final class Host {
+    static final int RECONNECT_LIMIT=3;
     static final class Failure extends IOException {
         final boolean unauthorized;
         Failure(String s) { this(s,false); }
@@ -70,7 +71,7 @@ final class Host {
         String deviceId="",pendingDevice="",changeDevice="";
         String hostId="",pendingHost="",changeHost="";
         int protocol=1;
-        boolean takeover,create,historyV1,workspaceV1;
+        boolean takeover,create,historyV1,workspaceV1,providersV1;
         String workspace="";
         String creating="",fresh="";
         String route(String room){return hostId+"#"+deviceId+"#"+room;}
@@ -191,11 +192,46 @@ final class Host {
         return state.paired()&&!state.pin.isEmpty()&&Nearby.local(state.endpoint)&&
                 (exit||state.lastGrant.isEmpty()&&state.change.isEmpty())&&ticket.isEmpty()&&!state.deviceId.isEmpty();
     }
+    // Only explicit path comparison probes alternate addresses. All candidates
+    // must have the same stored certificate, Host and credential. Never replay a command.
+    String quickest()throws IOException{
+        if(!switchable(false)||state.uncertain()||!state.creating.isEmpty())
+            throw new Failure("请先核对当前会话。");
+        LinkedHashSet<String> routes=new LinkedHashSet<>();
+        routes.add(state.endpoint);
+        List<String> saved=new ArrayList<>(state.links);Collections.reverse(saved);
+        if(!state.relay.isEmpty())routes.add(state.relay);
+        Set<String> types=new HashSet<>();
+        for(String route:saved)if(Nearby.local(route)&&!route.startsWith("relay://")&&
+             types.add(route.split(":",2)[0]))routes.add(route);
+        String fastest=null;long best=Long.MAX_VALUE;
+        for(String route:routes){
+            State probe=new State();probe.pin=state.pin;probe.endpoint=route;probe.cookie=state.cookie;
+            Host reader=new Host(probe,x->{});
+            try{
+                JsonObject args=obj("action","capabilities");
+                for(int i=0;i<2;i++){
+                    long start=System.nanoTime();
+                    JsonObject caps=reader.rpc("rez/mode",args);
+                    long ns=System.nanoTime()-start;
+                    if(!state.hostId.equals(text(caps,"hostId"))||!state.deviceId.equals(text(caps,"deviceId")))
+                        throw new Failure("电脑身份已变化。");
+                    if(i==1&&ns<best){best=ns;fastest=route;}
+                }
+            }catch(Nearby.Unavailable|Nearby.ReadTimeout lost){/* Another verified path may be usable. */}
+            catch(Failure error){
+                if(error.unauthorized){state.cookie="";state.takeover=state.create=false;save();}
+                throw error;
+            }finally{Nearby.keepOnly(state.endpoint);}
+        }
+        if(fastest==null)throw new Failure("没有可用通道。");
+        return fastest;
+    }
     void selectPath(String address)throws IOException{selectPath(address,false);}
     void probePath(String address)throws IOException{selectPath(address,false,true);}
     private void selectPath(String address,boolean exit)throws IOException{selectPath(address,exit,false);}
     private void selectPath(String address,boolean exit,boolean probeOnly)throws IOException{
-        if(!switchable(exit))throw new Failure("请先退出接管并核对未完成的操作。");
+        if(!switchable(exit))throw new Failure("请先核对未完成的操作。");
         address=Nearby.endpoint(address);
         if(address.startsWith("relay://")&&!address.equals(state.relay))throw new Failure("请先从已连接电脑同步中继地址。");
         State probe=new State();
@@ -215,7 +251,7 @@ final class Host {
         while(state.links.size()>12)state.links.remove(state.links.iterator().next());
         if(!probe.hostName.isEmpty())state.hostName=probe.hostName;
         state.endpoint=address;state.profile=probe.profile;state.relay=probe.relay;
-        state.create=probe.create;state.takeover=probe.takeover;state.protocol=probe.protocol;state.historyV1=probe.historyV1;state.workspaceV1=probe.workspaceV1;
+        state.create=probe.create;state.takeover=probe.takeover;state.protocol=probe.protocol;state.historyV1=probe.historyV1;state.workspaceV1=probe.workspaceV1;state.providersV1=probe.providersV1;
         try{save();}catch(IOException failed){state.endpoint=old;throw failed;}
         if(!probeOnly)Nearby.keepOnly(address);
     }
@@ -233,6 +269,7 @@ final class Host {
             state.relay=!state.pin.isEmpty()&&Nearby.validRelay(relay)?"relay://"+relay.substring(8):"";
             state.protocol=caps.get("version").getAsInt();
             state.historyV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("history-v1"));
+            state.providersV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("providers-v1"));
             state.workspaceV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("workspace-v1"));
             state.create=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("chat.create"));
             state.takeover=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("takeover.device"));
@@ -279,7 +316,11 @@ final class Host {
         JsonObject result=child(reply,"result");
         if(!id.equals(text(reply,"rpcId")))throw new Failure("回执不匹配，请核对原会话。");
         if(!flag(result,"ok",true)){
-            String code=text(child(result,"error"),"code");
+            JsonObject problem=child(result,"error");
+            String code=text(problem,"code");
+            String capacity=text(child(problem,"details"),"capacity");
+            if("devices".equals(capacity))throw new Failure("电脑已连接 30 台设备，请稍后重试。");
+            if("queue".equals(capacity))throw new Failure("当前设备请求排队中，请稍后重试。");
             if("gateway/interactions-forbidden".equals(code))throw new Failure("主机未允许此操作，请核对会话和设备授权。");
             throw new Failure("主机未确认，请重新查看会话状态。");
         }

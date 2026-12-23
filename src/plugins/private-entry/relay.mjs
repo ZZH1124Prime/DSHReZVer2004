@@ -5,15 +5,16 @@ import net from 'node:net'
 import http from 'node:http'
 import {fileURLToPath} from 'node:url'
 import {timingSafeEqual} from 'node:crypto'
+import {policy} from './admission.mjs'
 const path='/dshrez/v1'
 const roomPattern=/^[a-f0-9]{32}$/
 const welcome='ready-v1'
 export function rendezvous(server,room) {
   if(!roomPattern.test(room))throw new Error('Provide one 32-hex-character room code.')
   const gateway=new WebSocketServer({noServer:true,perMessageDeflate:false,maxPayload:262144})
-  let host,phone
+  let waiting,paired=0
   server.on('upgrade',(r,s,head)=>{
-    if(r.url!==path||r.headers.origin||r.headers.cookie||r.headers.authorization||gateway.clients.size>=12)return s.destroy()
+    if(r.url!==path||r.headers.origin||r.headers.cookie||r.headers.authorization||gateway.clients.size>=policy.devices*2+8)return s.destroy()
     gateway.handleUpgrade(r,s,head,client=>{
       let other
       client.alive=true
@@ -22,8 +23,8 @@ export function rendezvous(server,room) {
       client.on('error',()=>client.terminate())
       client.on('close',()=>{
         clearTimeout(deadline)
-        if(host===client)host=null
-        if(phone===client)phone=null
+        if(waiting===client)waiting=null
+        if(client.handset)paired--
         other?.terminate()
       })
       client.once('message',(raw,binary)=>{
@@ -32,18 +33,23 @@ export function rendezvous(server,room) {
         try{m=JSON.parse(raw)}catch{return client.terminate()}
         if(m?.v!==1||typeof m.room!=='string'||!roomPattern.test(m.room)||
             !timingSafeEqual(Buffer.from(m.room),Buffer.from(room)))return client.terminate()
-        if(m.role==='host'&&!host){
-          host=client;clearTimeout(deadline)
+        if(m.role==='host'&&!waiting&&paired<policy.devices){
+          const host=waiting=client;clearTimeout(deadline)
           client.send('waiting-v1')
           client.attach=peer=>{other=peer}
-        }else if(m.role==='phone'&&host&&!phone&&host.readyState===1){
-          phone=client;other=host;host.attach(phone)
+        }else if(m.role==='phone'&&waiting?.readyState===1&&paired<policy.devices){
+          const host=waiting,phone=client;waiting=null;paired++;client.handset=true;other=host;host.attach(phone)
           clearTimeout(deadline)
           host.send(welcome);phone.send(welcome)
         }else return client.terminate()
         client.on('message',(chunk,isBinary)=>{
           if(!isBinary||other?.readyState!==1||other.bufferedAmount>2097152)return client.terminate()
-          other.send(chunk,{binary:true})
+          // Backpressure only this pair, never the room or a different peer.
+          if(other.bufferedAmount>262144)client.pause()
+          other.send(chunk,{binary:true},err=>{
+            if(err)return client.terminate()
+            if(client.isPaused&&other.bufferedAmount<65536)client.resume()
+          })
         })
       })
     })
@@ -60,12 +66,19 @@ export function rendezvous(server,room) {
 // No application data or device credentials are added to the outer connection.
 export function outbound(origin,pin,pipe,status,options={}){
   const url=new URL(path,origin);url.protocol='wss:'
-  let active=true,delay=1200,session,timer
+  const sockets=new Set()
+  let active=true,failures=0,standby,timer
+  function replenish(ms=0){
+    if(!active||standby||timer||sockets.size>=policy.devices)return
+    timer=setTimeout(()=>{timer=null;open()},ms).unref()
+  }
   function open(){
-    if(!active)return
+    if(!active||standby||sockets.size>=policy.devices)return
     let joined=false,waiting=false,last=Date.now(),local
-    const ws=session=new WebSocket(url,{...options,followRedirects:false,rejectUnauthorized:true,perMessageDeflate:false,
+    const ws=standby=new WebSocket(url,{...options,followRedirects:false,rejectUnauthorized:true,perMessageDeflate:false,
         maxPayload:262144,handshakeTimeout:9000})
+    sockets.add(ws)
+    let stable
     const ping=setInterval(()=>{
       if(Date.now()-last>50000||(!waiting&&Date.now()-last>12000))return ws.terminate()
       if(ws.readyState===1)ws.ping()
@@ -74,19 +87,24 @@ export function outbound(origin,pin,pipe,status,options={}){
     ws.once('open',()=>ws.send(JSON.stringify({v:1,role:'host',room:pin.slice(0,32)})))
     ws.on('error',()=>ws.terminate())
     ws.on('close',()=>{
-      clearInterval(ping);local?.destroy()
+      clearInterval(ping);clearTimeout(stable);local?.destroy()
+      sockets.delete(ws)
+      if(standby===ws)standby=null
       if(!active)return
-      status(false)
-      if(joined)delay=650
-      timer=setTimeout(open,delay+Math.floor(Math.random()*250)).unref()
-      delay=Math.min(60000,delay*2)
+      if(joined){
+        // An established pair ending has no effect on the other pairs.
+        replenish()
+      }else{
+        status(false)
+        if(failures<policy.retries)replenish(1000*3**failures++ + Math.floor(Math.random()*250))
+      }
     })
     ws.once('message',(raw,binary)=>{
       if(binary||raw.toString()!=='waiting-v1')return ws.terminate()
-      delay=1200;waiting=true;status(true)
+      waiting=true;status(true);stable=setTimeout(()=>{failures=0},30000).unref()
       ws.once('message',(data,isBinary)=>{
         if(isBinary||data.toString()!==welcome)return ws.terminate()
-        joined=true
+        joined=true;standby=null;failures=0;replenish()
         local=net.createConnection(pipe)
         const stream=createWebSocketStream(ws,{highWaterMark:32768})
         local.on('error',()=>ws.terminate());stream.on('error',()=>local.destroy())
@@ -96,7 +114,7 @@ export function outbound(origin,pin,pipe,status,options={}){
     })
   }
   open()
-  return ()=>{active=false;clearTimeout(timer);session?.terminate()}
+  return ()=>{active=false;clearTimeout(timer);for(const ws of sockets)ws.terminate()}
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)&&process.argv[2]==='serve'){
   // Only for a separately managed server behind its own HTTPS reverse proxy.

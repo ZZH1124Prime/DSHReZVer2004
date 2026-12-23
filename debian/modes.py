@@ -6,7 +6,7 @@ assert base.name=='payload' and base.parents[3].name.startswith('ubuntu-root.')
 mods=base/'node_modules/@deepseek-ai'
 meta=base/'changes.json'
 changes=json.loads(meta.read_text())
-for part in ['scope.mjs','posix-state.mjs','plugin.py','plugin.json','nearby.mjs','link.mjs','relay.mjs','radio.py','transport.json']:
+for part in ['scope.mjs','admission.mjs','providers.mjs','posix-state.mjs','plugin.py','plugin.json','nearby.mjs','link.mjs','relay.mjs','radio.py','transport.json']:
     shutil.copyfile(Path('src/plugins/private-entry')/part,base/'plugins/private-entry'/part)
 def stamp(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def edit(name,expected,pairs,ui=False):

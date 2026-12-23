@@ -101,7 +101,11 @@ def safe_plugin_config(pid,obj):
     return dict(obj,enabled=obj.get('enabled',False))
 
 def configs():
-    return {pid:safe_plugin_config(pid,jsonfile(CONF/(pid+'.json'),{})) for pid in PLUGINS}
+    # Existing files, including explicit disable and single-link choices, win.
+    # On a new install, prepare both carriers. No socket is bound before a
+    # connection password exists. The model egress policy remains opt-in.
+    defaults={'private-entry':{'enabled':True,'links':'both'}}
+    return {pid:safe_plugin_config(pid,jsonfile(CONF/(pid+'.json'),defaults.get(pid,{}))) for pid in PLUGINS}
 
 def validate(cfg,root=ROOT):
     with tempfile.TemporaryDirectory() as temp:

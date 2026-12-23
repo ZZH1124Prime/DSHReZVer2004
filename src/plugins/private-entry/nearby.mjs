@@ -9,6 +9,8 @@ import os from 'node:os'
 import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {outbound} from './relay.mjs'
+import {policy} from './admission.mjs'
+import {ready} from './scope.mjs'
 import {createSecureContext} from 'node:tls'
 import {readPrivate,syncPath} from './posix-state.mjs'
 function certificate(dir){
@@ -76,75 +78,102 @@ function boot(){
       state.pin=identity.pin;save()}catch{state.error='identity';save();return}
   const doBT=mode==='both'||mode==='bluetooth',doLAN=mode==='both'||mode==='lan'
   const pipe=path.join(runtime,'rfcomm.sock')
-  let worker, retry, active, bt,registered=false
+  // Keep the RFCOMM profile alive across LAN/Avahi changes. Inbound
+  // sockets are redialled by the client, not by a second host-side dialler.
+  let bt
+  function registration(field,signal){
+    let worker,desired='',failures=0,retry
+    return function apply(args,restart=false){
+      const key=JSON.stringify(args)
+      if(!restart&&key===desired)return
+      clearTimeout(retry)
+      if(!restart)failures=0
+      desired=key
+      if(worker){const old=worker;worker=null;old.stdin.destroy()}
+      state[field]=false;save()
+      if(!args.length)return
+      const proc=worker=spawn('/usr/bin/python3',['-I',fileURLToPath(new URL('radio.py',import.meta.url)),...args],
+        {stdio:['pipe','pipe','ignore'],env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8'}})
+      proc.stdout.setEncoding('utf8')
+      let text=''
+      proc.stdout.on('data',chunk=>{
+        text=(text+chunk).slice(-256)
+        if(worker===proc&&text.includes(signal)){state[field]=true;save()}
+      })
+      proc.stdin.on('error',()=>{})
+      proc.on('error',()=>{})
+      const stable=setTimeout(()=>{if(worker===proc&&state[field])failures=0},30000).unref()
+      proc.on('close',()=>{
+        clearTimeout(stable)
+        if(worker!==proc)return
+        worker=null;state[field]=false;save()
+        if(failures<policy.retries)retry=setTimeout(()=>apply(args,true),1000*3**failures++).unref()
+      })
+    }
+  }
+  const bluetooth=registration('bluetooth','BT-OK')
+  const discovery=registration('discovery','NSD-OK')
   let debounce
   function update(){
+    save()
     clearTimeout(debounce)
-    debounce=setTimeout(refresh,350).unref()
-  }
-  function refresh(){
-    const ads=state.lan.map(x=>x.nic)
-    const token=JSON.stringify([ads,registered])
-    if(active===token){save();return}
-    active=token
-    if(worker){const old=worker;worker=null;old.stdin.destroy()}
-    state.discovery=state.bluetooth=false;save()
-    if(!ads.length&&!registered)return
-    const proc=worker=spawn('/usr/bin/python3',['-I',fileURLToPath(new URL('radio.py',import.meta.url)),registered?pipe:'-',...ads],
-      {stdio:['pipe','pipe','ignore'],env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8'}})
-    proc.stdout.setEncoding('utf8')
-    let text=''
-    proc.stdout.on('data',chunk=>{
-      text+=chunk
-      const end=text.lastIndexOf('\n')
-      if(end<0)return
-      const line=text.slice(0,end);text=text.slice(end+1)
-      if(worker!==proc)return
-      if(line.includes('BT-OK'))state.bluetooth=true
-      if(line.includes('NSD-OK'))state.discovery=true
-      save()
-    })
-    proc.stdin.on('error',()=>{})
-    proc.on('error',()=>{})
-    proc.on('close',()=>{
-      if(worker!==proc)return
-      state.bluetooth=state.discovery=false;save();active=null
-      clearTimeout(retry);retry=setTimeout(update,30000).unref()
-    })
+    debounce=setTimeout(()=>{
+      const ads=[...new Set(state.lan.map(x=>x.nic))].sort()
+      discovery(ads.length?['-',...ads]:[])
+    },350).unref()
   }
   if(doBT){
-    try{
-      if(fs.existsSync(pipe)&&fs.lstatSync(pipe).isSocket())fs.unlinkSync(pipe)
-      bt=listener(identity,target,()=>true)
-      bt.on('error',()=>{registered=false;update()})
-      bt.listen(pipe,()=>{
-        registered=true;update()
-        if(process.env.DSHREZ_RELAY){
-          state.relay=false;save()
-          outbound(process.env.DSHREZ_RELAY,identity.pin,pipe,value=>{state.relay=value;save()})
-        }
-      })
-    }catch{state.bluetooth=false;save()}
+    let stopRelay,failures=0
+    function bind(){
+      let recovering=false,stable
+      function fail(){
+        if(recovering)return
+        recovering=true;clearTimeout(stable)
+        bluetooth([]);stopRelay?.();stopRelay=null;bt?.close()
+        if(failures<policy.retries)setTimeout(bind,1000*3**failures++).unref()
+      }
+      try{
+        if(fs.existsSync(pipe)&&fs.lstatSync(pipe).isSocket())fs.unlinkSync(pipe)
+        bt=listener(identity,target,()=>true)
+        bt.on('error',fail)
+        bt.listen(pipe,()=>{
+          stable=setTimeout(()=>{failures=0},30000).unref()
+          bluetooth([pipe])
+          if(process.env.DSHREZ_RELAY){
+            state.relay=false;save()
+            stopRelay=outbound(process.env.DSHREZ_RELAY,identity.pin,pipe,value=>{state.relay=value;save()})
+          }
+        })
+      }catch{fail()}
+    }
+    bind()
   }
   if(!doLAN)return
-  const live=new Map()
+  const live=new Map(),failures=new Map()
   function sync(){
     const rows=addresses()
+    for(const key of failures.keys())if(!rows.some(r=>JSON.stringify(r)===key))failures.delete(key)
     for(const [key,record] of live)if(!rows.some(x=>JSON.stringify(x)===key)){
       live.delete(key);record.server.close();for(const s of record.sockets)s.destroy()
       state.lan=state.lan.filter(x=>x!==record.row);update()
     }
     for(const row of rows){
-      const key=JSON.stringify(row);if(live.has(key))continue
+      const key=JSON.stringify(row);if(live.has(key)||(failures.get(key)||0)>policy.retries)continue
       const sockets=new Set(),server=listener(identity,target,s=>subnet(row.address,s.remoteAddress,row.mask))
       server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s))})
       live.set(key,{server,row,sockets})
-      server.on('error',()=>{live.delete(key);state.lan=state.lan.filter(x=>x!==row);update()})
-      server.listen(port,row.address,()=>{state.lan.push(row);update()})
+      server.on('error',()=>{
+        if(live.get(key)?.server!==server)return
+        live.delete(key);failures.set(key,(failures.get(key)||0)+1)
+        server.close();for(const socket of sockets)socket.destroy()
+        state.lan=state.lan.filter(x=>x!==row);update()
+      })
+      server.listen(port,row.address,()=>{failures.delete(key);state.lan.push(row);update()})
     }
   }
   sync();setInterval(()=>{try{sync()}catch{}},15000).unref()
 }
 if(isMainThread&&process.argv[1]?.endsWith('/dsh/lib/bin.js')&&process.argv[2]==='web'&&['lan','bluetooth','both'].includes(process.env.DSHREZ_LINKS)){
-  try{boot()}catch{/* Optional radio failures must never prevent the local Host from starting. */}
+  const start=()=>{try{boot()}catch{}}
+  try{if(ready())start();else process.once("dshrez:entry-ready",start)}catch{/* Optional radio failures must never prevent the local Host from starting. */}
 }

@@ -97,7 +97,15 @@ with tempfile.TemporaryDirectory(prefix='rez-android-') as tmp:
                 assert rows and 0<rows[0]['seq']<query.get('beforeSeq',page['cursor']+1)
                 query.update(throughSeq=page['cursor'],beforeSeq=rows[0]['seq'])
             return [event for batch in reversed(pages) for event in batch]
-        exec((root/('android/tests/fleet.py' if os.getenv('QA_FLEET')=='peer' else 'tests/long.py' if os.getenv('QA_STRESS') else 'android/tests/nearby.py' if os.getenv('QA_NEARBY') else 'android/tests/fixture.py')).read_text())
+        if os.getenv('QA_MULTI'):
+            import secrets
+            secret=secrets.token_urlsafe()
+            assert owner.rpc('rez/mode',dict(action='set-password',password=secret))['done']
+            before=events()
+            subprocess.run([release/'bin/node',root/'tests/peers.mjs',release/'plugins/private-entry/nearby.mjs',origin,str(port),str(proc.pid)],
+                cwd=tmp,env=dict(env,QA_CYCLES=os.getenv('QA_CYCLES',''),QA_PACE=os.getenv('QA_PACE','')),input=secret,text=True,check=True,timeout=3600)
+            assert [e for e in events() if e['type']=='user/message']==[e for e in before if e['type']=='user/message']
+        else:exec((root/('android/tests/fleet.py' if os.getenv('QA_FLEET')=='peer' else 'tests/long.py' if os.getenv('QA_STRESS') else 'android/tests/nearby.py' if os.getenv('QA_NEARBY') else 'android/tests/fixture.py')).read_text())
         assert not (td/'egress').exists()
     finally:
         tls.server_close()

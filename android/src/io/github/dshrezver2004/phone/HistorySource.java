@@ -20,7 +20,7 @@ interface HistorySource {
             return before<0?h.changed(id,size,prior):h.read(id,size,before);
         }
         public void select(String id)throws IOException{
-            if(!h.state.lastGrant.isEmpty())throw new Failure("请先退出接管。");
+            if(!h.state.lastGrant.isEmpty())throw new Failure("请先核对会话设置。");
             h.state.sid=id;h.save();
         }
         public boolean create()throws IOException{return h.newConversation(true);}

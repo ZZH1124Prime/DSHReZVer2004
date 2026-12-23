@@ -151,6 +151,30 @@ public class NavUi{
   s.creating="";s.request="pending";assertEquals(7200,Phone.retryDelay(s,lost,2));
   System.out.println("PASS bounded lease check, no shorter delay on TLS, denial or unknown operations");
  }
+ @Test public void twoBackends() throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");
+  set("vault",new DeviceSpace(new Memory(),h->{}));
+  BlueStore local=new BlueStore(n->new Memory());set("local",local);
+  set("state",new Host.State());set("active",true);call("login");c.visible();idle();
+  tap("切换到独立聊天");uiQueue("BLUE_IO");assertTrue((Boolean)get("blue"));
+  assertNotNull(find(root(),"独立聊天"));tap("独立聊天");uiQueue("BLUE_IO");
+  assertNotNull(find(root(),"添加提供商"));tap("关闭");
+  tap("切换到远程对话");uiQueue("SERIAL");assertFalse((Boolean)get("blue"));
+  assertNotNull(find(root(),"远程对话"));assertNull(find(root(),"远程接管"));
+  c.destroy();System.out.println("PASS actual skull toggle in both directions, local title picker and Back");
+ }
+ @Test public void launcher()throws Exception{
+  p=Robolectric.buildActivity(Phone.class).create().get();
+  android.graphics.drawable.Drawable icon=p.getDrawable(R.mipmap.ic_launcher);
+  assertTrue(icon instanceof android.graphics.drawable.AdaptiveIconDrawable);
+  icon.setBounds(0,0,192,192);
+  Bitmap bmp=Bitmap.createBitmap(192,192,Bitmap.Config.ARGB_8888);
+  icon.draw(new Canvas(bmp));
+  String output=System.getProperty("rez.ui.output");
+  if(output!=null)try(FileOutputStream o=new FileOutputStream(new File(output,"launcher.png"))){bmp.compress(Bitmap.CompressFormat.PNG,95,o);}
+  assertTrue(android.graphics.Color.alpha(bmp.getPixel(96,96))==255);
+ }
  @Test public void disruptedConnection()throws Exception{
   ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
   p=c.get();panels=(Panels)get("panels");
@@ -172,6 +196,9 @@ public class NavUi{
   assertSame(list,find(root(),"出行测试"));
   Handler main=(Handler)get("main");Runnable tick=(Runnable)get("tick");
   assertTrue(main.hasCallbacks(tick));
+  call("resetRetry");for(int i=0;i<3;i++){call("recoverLink",30000L);assertTrue(main.hasCallbacks(tick));}
+  call("recoverLink",30000L);assertFalse(main.hasCallbacks(tick));assertTrue((Boolean)get("stoppedRetries"));
+  assertEquals(3,get("linkRetries"));call("resetRetry");assertFalse((Boolean)get("stoppedRetries"));
   p.onStop();uiQueue("SERIAL");assertFalse(main.hasCallbacks(tick));assertFalse(Nearby.foreground);
   assertEquals("pending",s.request);c.destroy();
   System.out.println("PASS timeout, TLS and lost submission states preserve list. Stop cancels foreground polling");
@@ -401,9 +428,17 @@ public class NavUi{
   panels.top().onBackPressed();idle();assertSame(drawer,panels.top());
   tap("关闭");assertNull(panels.top());
   System.out.println("PASS dialog close/cancel/system back same parent + ordinary title");
-  set("red",new Takeover("test"));call("frame","room");idle();assertNotNull(find(root(),"远程接管"));
-  JsonObject red=Host.obj("title","测试会话","selected","one","choices",JsonParser.parseString("[{\"key\":\"one\",\"label\":\"模型一\"}]"));
-  set("redData",red);call("preferences");idle();shot("remote-model");panels.top().onBackPressed();idle();set("red",null);
+  call("frame","room");idle();assertNotNull(find(root(),"远程对话"));
+  Host.State mock=new Host.State();mock.sid="test";mock.hostName="工作电脑";
+  JsonObject remoteRows=Host.obj("sid",mock.sid,"seq",4,"revision",3,"title","本次测试","selected","one",
+    "providers",new Gson().toJsonTree(Collections.singletonList(Host.obj("id","provider","name","示例模型","revision",1,
+        "models",new Gson().toJsonTree(Collections.singletonList(Host.obj("id","one","name","模型一","key","one")))))));
+  call("showRemote",new RemoteModels(mock,remoteRows),false);idle();shot("remote-model");
+  assertNull(find(root(),"编辑提供商 provider"));tap("添加提供商");shot("remote-add");
+  EditText newKey=(EditText)find(root(),"电脑 API Key");assertNotNull(newKey);assertEquals(0,newKey.length());
+  assertFalse(newKey.isSaveEnabled());assertNotNull(newKey.getTransformationMethod());tap("取消");
+  tap("添加模型");shot("remote-append");tap("取消");tap("关闭");assertNull(panels.top());
+  System.out.println("PASS same models sheet, paired computer adds only, secret starts blank, cancel leaves owner intact");
   Memory store=new Memory();BlueStore local=new BlueStore(n->store);
   Blue.Config cfg=local.open();cfg.key=UUID.randomUUID().toString();local.save(cfg);set("local",local);set("blue",true);
   call("bluePage",cfg.current,"历史名",cfg.model,true,0,0,Collections.emptyList());idle();shot("blue");assertNotNull(find(root(),"独立聊天"));
@@ -411,7 +446,7 @@ public class NavUi{
   tap("菜单");drawer=panels.top();tap("设置");settings=panels.top();shot("blue-settings");
   tap("重命名当前会话");shot("chat-name");tap("取消");assertSame(settings,panels.top());
   tap("删除当前会话");shot("delete");tap("取消");assertSame(settings,panels.top());
-  tap("独立 API Key 与模型");uiQueue("BLUE_IO");Dialog chooser=panels.top();shot("model");
+  tap("模型与提供商");uiQueue("BLUE_IO");Dialog chooser=panels.top();shot("model");
   tap("编辑提供商 deepseek");tap("更换");EditText key=(EditText)find(root(),"手机 API Key");assertNotNull(key);assertEquals(0,key.length());
   assertFalse(key.isSaveEnabled());assertTrue(key.isLongClickable());assertNotNull(key.getTransformationMethod());
   key.requestFocus();p.getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("test","a"));
@@ -427,7 +462,7 @@ public class NavUi{
   assertEquals(2,local.open().book.providers.get("deepseek").models.size());shot("models");
   tap("选择模型 "+Blue.MODELS[1]);uiQueue("BLUE_IO");
   assertSame(settings,panels.top());assertEquals(Blue.MODELS[1],local.open().model);assertTrue(cfg.key.equals(local.open().key));
-  tap("独立 API Key 与模型");uiQueue("BLUE_IO");chooser=panels.top();tap("编辑提供商 deepseek");shot("provider");
+  tap("模型与提供商");uiQueue("BLUE_IO");chooser=panels.top();tap("编辑提供商 deepseek");shot("provider");
   assertNull(find(root(),"按用量计费"));tap(Blue.OPENAI+"  ▾");
   ListView protocols=((AlertDialog)panels.top()).getListView();protocols.performItemClick(protocols.getChildAt(1),1,1);idle();
   assertEquals(Blue.MESSAGES,entry("Base URL").getText().toString());tap("保存");uiQueue("BLUE_IO");assertSame(chooser,panels.top());
@@ -443,7 +478,7 @@ public class NavUi{
   assertSame(chooser,panels.top());tap("编辑提供商 deepseek");shot("model-empty");tap("取消");tap("关闭");assertSame(settings,panels.top());
   tap("关闭");assertSame(drawer,panels.top());tap("关闭");
   assertSame(history,get("history"));assertSame(draft,get("draft"));assertEquals("未发的草稿",draft.getText().toString());
-  System.out.println("PASS 3 titles, blue cancel/back/error/retry/save/explicit clear; same settings, history and draft");
+  System.out.println("PASS 2 titles, local cancel/back/error/retry/save/explicit clear; same settings, history and draft");
   Blue.Turn turn=new Blue.Turn("本次任务有什么结果？");turn.done=true;turn.reply="**验证完成**。以下项目已检查。";turn.summary="一条可展开的公开摘要。";
   call("bluePage",cfg.current,"历史名",cfg.model,true,1,1,Collections.singletonList(turn));idle();
   tap("展开思考过程");shot("conversation");tap("收起思考过程");

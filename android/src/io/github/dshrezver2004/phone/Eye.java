@@ -7,8 +7,6 @@ import android.widget.ImageView;
 
 /** Static artwork. The fill changes only when a real handshake stage finishes. */
 final class Eye extends ImageView {
-    private final GestureDetector gestures;
-    private final EyeActions confirm;
     private float fill;
     private int color;
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -17,33 +15,22 @@ final class Eye extends ImageView {
     private static synchronized Bitmap[] sprites(android.content.res.Resources res){
         if(artwork==null)artwork=new Bitmap[]{
             BitmapFactory.decodeResource(res,R.drawable.rez_steel),
-            BitmapFactory.decodeResource(res,R.drawable.rez_red),
             BitmapFactory.decodeResource(res,R.drawable.rez_blue),
             BitmapFactory.decodeResource(res,R.drawable.welcome)};
         return artwork;
     }
     private final RectF bounds=new RectF();
-    Eye(Context c,Runnable single,Runnable twice,Runnable leave){
+    Eye(Context c,Runnable toggle,Runnable leave){
         super(c);
         setFocusable(true);setClickable(true);setLongClickable(true);
-        confirm=new EyeActions(single,twice,leave);
-        setOnClickListener(v->confirm.single());
-        setOnLongClickListener(v->{confirm.hold();return true;});
-        mark=sprites(getResources())[3];
-        paint.setFilterBitmap(true);
-        gestures=new GestureDetector(c,new GestureDetector.SimpleOnGestureListener(){
-            public boolean onDown(MotionEvent e){return true;}
-            public boolean onSingleTapConfirmed(MotionEvent e){if(isAttachedToWindow()&&hasWindowFocus())performClick();return true;}
-            public boolean onDoubleTap(MotionEvent e){if(isAttachedToWindow()&&hasWindowFocus())confirm.twice();return true;}
-            public void onLongPress(MotionEvent e){if(isAttachedToWindow()&&hasWindowFocus())performLongClick();}
-        });
+        setOnClickListener(v->toggle.run());
+        setOnLongClickListener(v->{leave.run();return true;});
+        mark=sprites(getResources())[2];paint.setFilterBitmap(true);
         phase(0,0);
     }
-    @Override public boolean onTouchEvent(MotionEvent e){if(e.getActionMasked()==MotionEvent.ACTION_DOWN)confirm.down();gestures.onTouchEvent(e);return true;}
     void phase(float stage,int rgb){
         fill=stage;color=rgb;
-        setContentDescription(color==0?(fill>0?"连接中，长按退出等待":"单击申请接管，双击独立聊天"):
-            color==0xffff3624?"红眼接管，单击会话设置，长按退出":"蓝眼独立聊天，单击设置，长按退出");
+        setContentDescription(color==0?(fill>0?"正在打开，长按取消":"切换到独立聊天"):"切换到远程对话");
         invalidate();
     }
     @Override protected void onDraw(Canvas canvas){
@@ -55,7 +42,7 @@ final class Eye extends ImageView {
             canvas.save();canvas.clipRect(0,0,side,side*(1-fill)+side*.018f);
             canvas.drawBitmap(mark,null,bounds,paint);canvas.restore();
         }
-        if(lit!=null&&color!=0)canvas.drawBitmap(lit[color==0xffff3624?1:2],null,bounds,paint);
+        if(lit!=null&&color!=0)canvas.drawBitmap(lit[1],null,bounds,paint);
         else if(lit!=null&&fill>0){
             float boundary=side*(1-fill),fade=side*.018f;
             canvas.save();canvas.clipRect(0,boundary+fade,side,side);canvas.drawBitmap(lit[0],null,bounds,paint);canvas.restore();

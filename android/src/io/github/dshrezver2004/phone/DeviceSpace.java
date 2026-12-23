@@ -117,7 +117,7 @@ final class DeviceSpace {
             Slot slot=item.getValue();
             if(!slot.state.paired()||!pin.equals(slot.state.pin)||pin.isEmpty()&&!endpoint.equals(slot.state.endpoint))continue;
             if(unsettled(prior.state)&&prior!=slot)throw new Host.Failure("请先核对当前设备的待处理操作。");
-            if(!slot.state.lastGrant.isEmpty())throw new Host.Failure("请先退出接管。");
+            if(!slot.state.lastGrant.isEmpty())throw new Host.Failure("请先核对会话设置。");
             Host h=new Host(slot.state,ignored->{});
             try{if(endpoint.equals(slot.state.endpoint))h.identify();else h.probePath(endpoint);}
             catch(Host.Failure error){
@@ -164,10 +164,13 @@ final class DeviceSpace {
     }
     // An address change never accepts a new fingerprint or a new principal.
     // Keep the original selection on failed probes and do not resend an operation.
-    synchronized void reroute(String key,String input)throws IOException{
+    synchronized String reroute(String key,String input)throws IOException{
         Book book=load();Slot slot=get(book,key);Host.State s=slot.state;
         if(!key.equals(book.active))throw new Host.Failure("当前设备已变化。");
-        try{new Host(s,x->{}).selectPath(input);}
+        try{
+            Host h=new Host(s,x->{});
+            h.selectPath(input==null?h.quickest():input);
+        }
         catch(Host.Failure denied){
             // A revoked token must stay revoked even when probing a different path.
             if(denied.unauthorized&&!s.paired()){
@@ -178,7 +181,7 @@ final class DeviceSpace {
         unique(book,key,s);
         slot.revision++;book.generation++;book.paused=false;
         slot.observed=slot.lastOnline=System.currentTimeMillis();slot.online=true;
-        storage.write(book);
+        storage.write(book);return s.endpoint;
     }
     synchronized boolean paused()throws IOException{return load().paused;}
     synchronized boolean pause()throws IOException{

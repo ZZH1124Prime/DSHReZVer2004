@@ -20,8 +20,8 @@ final class NavigationCheck {
         check(path.accept(form2,()->writes[0]++));path.closed(form2);
         check(path.top()==settings&&settings.offset==143&&settings.expanded&&writes[0]==1);
         path.back();check(path.top()==drawer);path.back();check(!path.back());
-        check("远程对话".equals(EyeActions.title(false,false))&&"远程接管".equals(EyeActions.title(false,true))
-              &&"独立聊天".equals(EyeActions.title(true,false)));
-        System.out.println("PASS nested navigation, Back and stale callback guard, save updates once, three fixed mode titles");
+        check("远程对话".equals(EyeActions.title(false))
+              &&"独立聊天".equals(EyeActions.title(true)));
+        System.out.println("PASS nested navigation, Back and stale callback guard, save updates once, two backend titles");
     }
 }

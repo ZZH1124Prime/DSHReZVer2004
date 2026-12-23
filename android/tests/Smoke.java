@@ -124,11 +124,24 @@ public class Smoke {
         check(first.data.get(0).thought.equals("公开摘要一")&&first.data.get(0).body.isEmpty());
         check(first.data.get(2).body.equals("本地预览")&&first.data.get(2).thought.endsWith("摘要二"));
         stream.close();
+        // Switch backend with an in-flight remote answer. No local network
+        // calls: only this Blue instance receives the fixture connection.
+        String oldRoute=h.state.route(id),priorDisk=disk;
+        Blue.Config local=new Blue.Config();local.provider.id="deepseek-official";
+        local.key=BlueSmoke.fake;local.model="deepseek-flash";
+        BlueSmoke.status=200;BlueSmoke.event=BlueSmoke.part("content","独立回复")+BlueSmoke.done;
+        Blue.Turn isolated=new Blue.Turn("手机问题");
+        new Blue(BlueSmoke.Model::new).chat(local,Collections.emptyList(),isolated,t->{});
+        check(BlueSmoke.calls==1&&isolated.done&&isolated.reply.equals("独立回复"));
+        check(priorDisk.equals(disk)&&!disk.contains(BlueSmoke.fake));
+        h=reopen();check(oldRoute.equals(h.state.route(h.state.sid)));
         Observer second=new Observer();
         stream=new Follow(h,h.read(id,60),second);stream.start();
         second.waitFor(2);
         check(second.data.get(0).body.startsWith("本地预览")&&second.data.get(0).thought.endsWith("摘要二"));
         check(second.data.get(0).key.equals(first.data.get(2).key));
+        check(second.data.stream().noneMatch(x->x.body.contains("独立回复"))&&BlueSmoke.calls==1);
+        System.out.println("PASS remote live -> local once -> reconnect original attempt, identical provider IDs isolated");
         System.out.println("PASS live public summary / answer, reconnect baseline with same attempt");
         Host.Snapshot next=finished(h,id);
         stream.close();
@@ -235,6 +248,33 @@ public class Smoke {
         deniedStream(h,"settings/watch",Host.obj());
         deniedStream(h,"session/follow",Host.obj("request",Host.obj("address",Host.obj("kind","session","sessionId",id),"maxMessages",2,"assistantStream",true,"activate",true)));
         System.out.println("PASS unrelated and activation-enabled subscriptions refused");
+        if(h.state.providersV1){
+            RemoteModels book=RemoteModels.read(h);
+            Blue.Provider custom=new Blue.Provider();
+            custom.id="fixture-native";custom.baseUrl="https://fixture.invalid/v1";custom.name="Fixture";
+            ModelBook.Model a=new ModelBook.Model("test-a","A",64000,8192);
+            String inputKey=UUID.randomUUID().toString();
+            custom.baseUrl="https://127.0.0.1";
+            try{book.append(h,custom,a,inputKey);throw new AssertionError();}catch(Host.Failure expected){check(expected.getMessage().contains("检查"));}
+            custom.baseUrl="https://fixture.invalid/v1";
+            book.append(h,custom,a,inputKey);
+            check(!disk.contains(inputKey));book=RemoteModels.read(h);
+            check(book.canAdd(custom.id)&&book.view.providers.get(custom.id).models.containsKey(a.id));
+            check(!GSON.toJson(book.view).contains(inputKey));
+            try{book.append(h,custom,a,inputKey);throw new AssertionError();}catch(Host.Failure exists){}
+            book.append(h,custom,new ModelBook.Model("tenant/test-b","B",128000,8192),null);
+            book=RemoteModels.read(h);
+            check(book.view.providers.get(custom.id).models.size()==2);
+            check(!book.view.providers.get(custom.id).models.containsKey("unexpected"));
+            String original=book.view.active;
+            book.select(h,custom.id,"tenant/test-b");
+            book=RemoteModels.read(h);check(book.view.selected(custom.id,"tenant/test-b"));
+            if(!original.isEmpty()){
+                String[] ids=original.split("#",2);book.select(h,ids[0],ids[1]);
+            }else book.select(h,"deepseek-official","deepseek-flash");
+            check(h.state.lastGrant.isEmpty()&&h.state.change.isEmpty());
+            System.out.println("PASS native provider insert, append-only models, opaque key, session selection and release");
+        }
         Takeover red=new Takeover(id);red.request(h);
         check(Takeover.active(red.call(h,"sync")));
         refused(h,"rez/mode",Host.obj("action","allow","sid",id,"id",red.id));
@@ -253,7 +293,7 @@ public class Smoke {
         Thread.sleep(480);
         String model="";
         for(JsonElement el:sync.getAsJsonArray("choices")){
-            String key=Host.text(el.getAsJsonObject(),"key");if(!key.equals(Host.text(sync,"selected")))model=key;
+            String key=Host.text(el.getAsJsonObject(),"key");if(Host.text(el.getAsJsonObject(),"label").startsWith("deepseek-official · ")&&!key.equals(Host.text(sync,"selected")))model=key;
         }
         check(!model.isEmpty());
         JsonObject changed=red.change(h,conflict,"model",model);
@@ -282,7 +322,10 @@ public class Smoke {
         desktop("UNPERMIT");
         check("expired".equals(Host.text(red.call(h,"status"),"phase")));
         Takeover.reconcile(h);
-        try{new Takeover(id).request(h);throw new AssertionError();}catch(Host.Failure expected){check(expected.getMessage().contains("未获接管"));}
+        try{new Takeover(id).request(h);throw new AssertionError();}catch(Host.Failure expected){check(expected.getMessage().contains("未获设置"));}
+        if(h.state.providersV1){
+            try{RemoteModels.read(h);throw new AssertionError();}catch(Host.Failure denied){check(!denied.unauthorized);}
+        }
         check(!h.list().isEmpty());
         System.out.println("PASS no PC presence required, withdrawal denies new grants while ordinary read remains");
         Set<String> priorRooms=new HashSet<>();

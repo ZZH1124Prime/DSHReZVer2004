@@ -325,7 +325,7 @@ class Manager(Gtk.Application):
                 if mode in ('both','all','bluetooth','relay'):parts.append('蓝牙已就绪' if radio.get('bluetooth') else '蓝牙暂不可用')
                 if mode in ('https','all'):parts.append('私有 HTTPS')
                 if mode=='relay':parts.append('中继已连接' if radio.get('relay') else '中继未连接')
-                if not data['configured']:parts.append('请设置连接密码')
+                if not data['configured']:parts=['请设置连接密码']
                 msg=data['error'] or ('证书不可用' if radio.get('error') else ' · '.join(parts))
             else:
                 out=e.get('observed_interface') or data['selected']
@@ -350,11 +350,11 @@ class Manager(Gtk.Application):
             name=g.get('label') or '手机 · '+g['known'][-6:]
             if g.get('label') and sum(x.get('label')==name for x in data['grants'])>1:name+=' · '+g['known'][-4:]
             item(line,Gtk.Image.new_from_icon_name('phone-symbolic',Gtk.IconSize.BUTTON))
-            title=item(line,label(name+(' · 接管中' if 'sid' in g else '')),True)
+            title=item(line,label(name+(' · 正在设置会话' if 'sid' in g else '')),True)
             title.set_ellipsize(Pango.EllipsizeMode.END);title.set_width_chars(6);title.set_max_width_chars(16)
             title.set_tooltip_text(name)
 
-            if 'sid' in g:item(line,button('结束接管',lambda g=g:self.act(lambda:api.command('release',g['device'],lease=g['id'],sid=g['sid']))))
+            if 'sid' in g:item(line,button('结束授权',lambda g=g:self.act(lambda:api.command('release',g['device'],lease=g['id'],sid=g['sid']))))
             if g.get('permit',True):item(line,button('撤销许可',lambda g=g:self.act(lambda:api.command('unpermit',g['device']))))
             item(line,button('解除配对',lambda g=g:self.act(lambda:api.command('revoke',g['device'])))).set_name('rez-remove')
         self.space.set_name('rez-devices')

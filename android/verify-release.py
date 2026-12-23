@@ -40,6 +40,10 @@ def snapshot(apk):
         identity=hashlib.sha256(dex).hexdigest()
         launcher,=[f for f in z.namelist() if f.startswith('res/drawable') and f.endswith('/stone.png')]
         icon=hashlib.sha256(z.read(launcher)).hexdigest()
+        if int(code)>=19:
+            check('android:roundIcon(' in xml and 'res/mipmap-anydpi-v26/ic_launcher.xml' in z.namelist(),'Missing adaptive mask')
+            check(all('res/mipmap-'+density+'-v4/ic_launcher.png' in z.namelist() for density in ('mdpi','hdpi','xhdpi','xxhdpi','xxxhdpi')),'Missing density')
+            check(all(x in dex for x in (b'providers-v1',b'thinking_delta',b'reasoning_content',b'dshrez.blue.v1')),'Missing backend integration')
         if int(code)>=4:
             check(all(x in dex for x in [b'session/follow',b'WebSocketClient',b'setEndpointIdentificationAlgorithm',b'JLatexMathPlugin',b'TablePlugin',b'reasoning-delta',b'text-delta']), 'Missing streaming or native presentation component')
             check(any(name.endswith('/DefaultTeXFont.xml') for name in z.namelist()),'Missing math assets')

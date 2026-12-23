@@ -85,7 +85,7 @@ function admit(s,{origin,port}) {
       const r=http.request({host:'127.0.0.1',port,method:'POST',path:route,agent,headers:{
         ...headers,'Content-Type':'application/json','Content-Length':packet.length,...(pairing?{}:{Cookie:cookie})}})
       requests.set(id,r)
-      const timer=setTimeout(()=>r.destroy(),11500).unref()
+      const timer=setTimeout(()=>r.destroy(),sliced?35000:11500).unref()
       const done=(...args)=>{clearTimeout(timer);if(requests.delete(id))answer(...args)}
       r.on('error',()=>done(503))
       r.on('response',res=>{
@@ -116,12 +116,12 @@ function admit(s,{origin,port}) {
 export function listener(identity,target,permit){
   const server=https.createServer({key:identity.key,cert:identity.cert,minVersion:'TLSv1.2',handshakeTimeout:7000,
       headersTimeout:8000,requestTimeout:10000,maxHeaderSize:4096},(_,r)=>r.writeHead(404).end())
-  server.maxConnections=20;server.setTimeout(65000,s=>s.destroy())
+  server.maxConnections=contract.limits.devices*2+12;server.setTimeout(65000,s=>s.destroy())
   server.prependListener('connection',sock=>{if(!permit(sock))sock.destroy()})
   const mux=new WebSocketServer({noServer:true,maxPayload:contract.maxRequest+8192,perMessageDeflate:false})
   server.on('upgrade',(req,sock,head)=>{
     if(req.url!==contract.path||req.headers.origin||req.headers.cookie||req.headers.authorization||
-       req.headers.host!==contract.serverName||mux.clients.size>=12)return sock.destroy()
+       req.headers.host!==contract.serverName||mux.clients.size>=contract.limits.devices*2+4)return sock.destroy()
     mux.handleUpgrade(req,sock,head,ws=>admit(ws,target))
   })
   server.on('close',()=>{for(const client of mux.clients)client.terminate();mux.close()})

@@ -13,21 +13,21 @@ final class Takeover {
     Takeover(String sid,String id){this.sid=sid;this.id=id;}
     private JsonObject packet(String action){return obj("action",action,"sid",sid,"id",id);}
     JsonObject call(Host h,String op)throws IOException{
-        if(!h.state.sid.equals(sid)&&!"exit".equals(op))throw new Failure("会话已切换，接管已退出。");
+        if(!h.state.sid.equals(sid)&&!"exit".equals(op))throw new Failure("会话已切换。");
         return h.rpc("rez/mode",packet(op));
     }
     void request(Host h)throws IOException{
-        if(!h.state.takeover)throw new Failure("请先将电脑更新到支持接管的版本。");
+        if(!h.state.takeover)throw new Failure("请先将电脑更新到支持会话设置的版本。");
         if(h.state.uncertain()||!h.state.change.isEmpty())throw new Failure("请先核对上次操作。");
         if(!h.state.sid.equals(sid)||!h.state.lastGrant.isEmpty())throw new Failure("请先核对原会话。");
         JsonObject caps=h.rpc("rez/mode",obj("action","capabilities"));
         if(!h.state.hostId.equals(text(caps,"hostId"))||h.state.deviceId.isEmpty()||!h.state.deviceId.equals(text(caps,"deviceId")))
             throw new Failure("主机或设备身份已变化。");
-        if(!flag(caps,"canTakeover",true))throw new Failure("此设备未获接管许可，可继续普通会话。");
+        if(!flag(caps,"canTakeover",true))throw new Failure("此设备未获设置许可。");
         JsonObject a=packet("request");a.addProperty("challenge",text(caps,"challenge"));
         h.state.lastGrant=id;h.state.lastRoom=sid;h.save();
         String phase=text(h.rpc("rez/mode",a),"phase");
-        if(!"active".equals(phase))throw new Failure("busy".equals(phase)?"主机正在处理其他操作，请稍后再试。":"接管权限已失效，请核对设备授权。");
+        if(!"active".equals(phase))throw new Failure("busy".equals(phase)?"主机正在处理其他操作，请稍后再试。":"设置权限已失效，请核对设备授权。");
     }
     static boolean active(JsonObject v){return "active".equals(text(v,"phase"));}
     static String label(JsonObject data){
@@ -75,7 +75,7 @@ final class Takeover {
             JsonObject a=last.packet("receipt");a.addProperty("request",s.change);
             JsonObject r=h.rpc("rez/mode",a);
             String phase=text(r,"phase");
-            boolean known=Arrays.asList("applied","conflict","refused").contains(phase);
+            boolean known=Arrays.asList("applied","conflict","refused","invalid","incomplete","busy").contains(phase);
             if(known)s.change="";
             result=("applied".equals(phase)?"电脑已确认上次操作":known?"电脑未应用，状态已变化":"上次修改结果未知，仅可查阅")+" · "+text(r,"title");
         }

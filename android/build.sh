@@ -22,6 +22,7 @@ else
     cp android/artwork/launcher.png "$stage/res/drawable-nodpi/stone.png"
     cp android/artwork/NOTICE.md "$stage/assets/ANDROID-ICON.md"
 fi
+java -Djava.awt.headless=true android/LauncherDensities.java "$stage/res/drawable-nodpi/stone.png" "$stage/res"
 cp android/artwork/NOTICE-B2.md "$stage/assets/ANDROID-B2.md"
 cp LICENSE NOTICE "$stage/assets/"
 cp src/brand/SOURCE.md "$stage/assets/ARTWORK.md"

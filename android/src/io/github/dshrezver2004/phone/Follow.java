@@ -153,6 +153,7 @@ final class Follow implements AutoCloseable {
         closed=true;approval=null;running=false;
         socket.close();
     }
+    boolean healthy(){return ready&&!closed&&socket.isOpen();}
     boolean running(){return running&&!closed;}
     boolean belongsTo(Host.State state){return sid.equals(state.sid)&&route.equals(state.route(sid));}
     boolean current(Approval a){return !closed&&socket.isOpen()&&a!=null&&a==approval&&sid.equals(a.agent);}

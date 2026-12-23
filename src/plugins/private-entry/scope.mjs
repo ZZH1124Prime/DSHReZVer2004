@@ -6,6 +6,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {hostname} from 'node:os'
 import {publish,readPrivate} from './posix-state.mjs'
+import {Admission,Capacity,policy as limits} from './admission.mjs'
+import {book,append,eligible} from './providers.mjs'
+const admission=new Admission()
+export function ready(){return Boolean(directory().epoch)}
 let identity
 function hostId(){
   if(!identity){
@@ -25,7 +29,7 @@ function hostId(){
 function capabilities(d){
   const canTakeover=permitted(d.device)
   if(canTakeover&&!d.challenge)d.challenge=randomUUID()
-  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,features:['installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','model','title'],
+  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,maxDevices:limits.devices,retries:limits.retries,features:['installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','providers-v1','model','title'],
     ...(process.env.DSHREZ_LINKS?{transport:{version:1,mode:process.env.DSHREZ_LINKS}}:{}),
     ...(process.env.DSHREZ_RELAY?{relay:process.env.DSHREZ_RELAY}:{}),
     canTakeover,challenge:canTakeover?d.challenge:undefined}
@@ -60,7 +64,7 @@ export function revoke(fingerprint){
   const d=devices.get(fingerprint)
   if(!d)return
   devices.delete(fingerprint)
-  d.revoked=true;end(d);d.receipts.clear()
+  d.revoked=true;admission.detach(d);end(d);d.receipts.clear()
 }
 export function pair(login){
   const key=login.fingerprint
@@ -76,7 +80,7 @@ export function pair(login){
   requireThat(d.device===login.device.id)
   if(uuid(login.device.lastKnownDeviceId))identify(login.fingerprint,login.device.lastKnownDeviceId)
   phones.set(login.peer,d);d.connections.add(login)
-  login.peer.signal.addEventListener('abort',()=>d.connections.delete(login),{once:true})
+  login.peer.signal.addEventListener('abort',()=>{d.connections.delete(login);if(!d.connections.size)admission.detach(d)},{once:true})
 }
 function current(d){
   const g=d.grant
@@ -198,6 +202,7 @@ function publicFrame(f){
 export async function* stream(peer,endpoint,payload,open){
   const d=phones.get(peer)
   limit(d,true)
+  admission.attach(d)
   requireThat(shape(payload,'args')||shape(payload,'args','ticket'))
   let sid
   if(endpoint==='session/follow'){
@@ -275,6 +280,7 @@ async function rotate(a){
       try{persist(next)}finally{
         if(policy===next){
           challenges.clear();failures=blockedUntil=0
+          if(!previous.epoch)queueMicrotask(()=>process.emit('dshrez:entry-ready'))
           for(const id of [...devices.keys()])revoke(id)
         }
       }
@@ -387,7 +393,7 @@ function option(provider,model){
 async function catalog(call){
   const groups=(await call('models/catalog',{})).groups
   return groups.flatMap(g=>g.models.map(m=>({key:option(g.id,m.id),provider:g.id,model:m.id})))
-    .filter(m=>[m.model,m.provider].every(x=>typeof x==='string'&&/^[a-zA-Z0-9_.-]{1,80}$/.test(x)&&!/^sk-/i.test(x)))
+    .filter(m=>eligible(m.provider,m.model))
 }
 async function snapshot(call,sid){
   const p=await call('session/projections',{request:{sessionId:sid}})
@@ -471,11 +477,11 @@ async function mode(a,d,call,peer,signal,gateway){
     if(a.challenge!==d.challenge)return {phase:'expired'}
     if(g||d.creating||Date.now()<maintenanceUntil)return {phase:'busy'}
     if(Date.now()>d.window){d.grants=0;d.window=Date.now()+60000}
-    requireThat(++d.grants<=5)
+    requireThat(++d.grants<=20)
     const list=(await call('session/list',{_request:{}})).items
     requireThat(list.some(x=>x.sessionId===sid&&!x.parentSessionId)&&!d.revoked&&!signal.aborted&&!peer.signal.aborted)
     requireThat(permitted(d.device)&&d.challenge===a.challenge&&!d.issued.has(id))
-    if(Date.now()<maintenanceUntil||[...devices.values()].some(x=>current(x)))return {phase:'busy'}
+    if(Date.now()<maintenanceUntil||[...devices.values()].some(x=>current(x)?.sid===sid))return {phase:'busy'}
     d.challenge=null
     if(d.issued.size>=256)d.issued.delete(d.issued.values().next().value)
     d.issued.add(id);d.visible.add(sid)
@@ -497,9 +503,40 @@ async function mode(a,d,call,peer,signal,gateway){
     const now=await snapshot(call,sid)
     return {...now,phase:record?.id===id&&record.sid===sid?record.phase:'unknown'}
   }
-  requireThat(['sync','status','apply'].includes(action))
+  if(action==='book'){
+    requireThat(shape(a,'action','sid','id')&&permitted(d.device)&&!g)
+    const list=(await call('session/list',{_request:{}})).items
+    requireThat(list.some(x=>x.sessionId===sid&&!x.parentSessionId))
+    const view=await book(call,option)
+    const now=await snapshot(call,sid)
+    requireThat(!signal.aborted&&!peer.signal.aborted&&!d.revoked&&permitted(d.device))
+    return {...now,...view}
+  }
+  requireThat(['sync','status','apply','append'].includes(action))
   if(!g||g.sid!==sid||g.id!==id)return {phase:'expired'}
   if(!g.accepted)return {phase:'pending'}
+  if(action==='append'){
+    requireThat(shape(a,'action','id','sid','request','seq','revision','pid','model','profile')&&uuid(a.request)&&integer(a.seq))
+    const known=d.receipts.get(a.request)
+    if(known){
+      requireThat(known.op==='append'&&known.id===id&&known.sid===sid)
+      return {phase:known.phase}
+    }
+    if(g.mutating)return {phase:'busy'}
+    requireThat((g.count=(g.count||0)+1)<=8)
+    g.mutating=true
+    const entry={op:'append',sid,id,phase:'pending'}
+    if(d.receipts.size>=256)d.receipts.delete(d.receipts.keys().next().value)
+    d.receipts.set(a.request,entry)
+    try{
+      const live=()=>requireThat(active(d,sid,id)&&!signal.aborted&&!peer.signal.aborted&&permitted(d.device)&&Date.now()>=maintenanceUntil)
+      const now=await snapshot(call,sid)
+      if(now.seq!==a.seq)return {phase:entry.phase='conflict'}
+      live()
+      return {phase:entry.phase=await append(call,a,live)}
+    }catch{return {phase:entry.phase='unknown'}}
+    finally{g.mutating=false}
+  }
   if(action==='sync'){
     requireThat(shape(a,'action','sid','id'))
     const choices=(await catalog(call)).map(({key,model,provider})=>({key,label:provider+' · '+model}))
@@ -573,6 +610,7 @@ function compactPage(result,view) {
   return result
 }
 export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
+  let release
   try{
     requireThat(peer&&!peer.signal.aborted&&!signal.aborted)
     const d=phones.get(peer)
@@ -581,6 +619,8 @@ export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
       return ok(await localControl(payload.args))
     }
     limit(d)
+    release=await admission.take(d,peer,signal)
+    requireThat(!d.revoked&&!peer.signal.aborted&&!signal.aborted)
     requireThat(routes.has(endpoint)&&(shape(payload,'args')||shape(payload,'args','ticket')))
     const a=payload.args
     const call=async(method,args)=>{
@@ -622,5 +662,8 @@ export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
     }
     if(window)return ok(compactPage(safe,window))
     return ok(safe)
-  }catch{return denied()}
+  }catch(e){
+    if(e instanceof Capacity)return {ok:false,error:{code:'gateway/interactions-forbidden',message:'Private capacity',details:{capacity:e.kind}}}
+    return denied()
+  }finally{release?.()}
 }
