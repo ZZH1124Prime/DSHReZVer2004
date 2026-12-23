@@ -36,7 +36,7 @@ const server=http.createServer(async(req,res)=>{
  const latest=JSON.stringify(JSON.parse(body).messages.at(-1))
  const asking=latest.includes('Android 一')||latest.includes('Android 二'), cancel=latest.includes('Android stop')
  const permission=latest.includes('Android permission')&&!latest.includes('tool_result')
- const thought=asking&&!body.includes('Android 二')
+ const thought=asking&&!body.includes('Android 二')||latest.includes('电脑端的新问题')
  const emit=f=>res.write('event: '+f.type+'\ndata: '+JSON.stringify(f)+'\n\n')
  res.writeHead(200,{'content-type':'text/event-stream'})
  emit({type:'message_start',message:{type:'message',role:'assistant',id:'msg_preview',model:'preview',usage:{input_tokens:2,output_tokens:0},content:[]}})

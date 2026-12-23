@@ -177,6 +177,10 @@ try:
             link.stdin.write(line);link.stdin.flush()
             assert link.stdout.readline().strip()=='ready'
             runner.stdin.write('done\n');runner.stdin.flush()
+        if line.strip()=='DESKTOP-MESSAGE':
+            assert os.getenv('QA_PARTS')=='1'
+            assert owner.submit('send',sid,'电脑端的新问题','desktop-follow-24')['state']=='accepted'
+            runner.stdin.write('done\n');runner.stdin.flush()
         if line.strip()=='CRASH':
             assert os.getenv('QA_CRASH')=='1' and owner.rpc('state',dict(sessionId=sid))['running']
             assert proc.pid>1 and proc.poll() is None and Path('/proc',str(proc.pid),'cwd').resolve()==work
@@ -213,9 +217,17 @@ try:
             assert owner.inspect(sid)['finish']=='interrupted'
             print('PASS same TLS identity and interrupted CLI state after isolated restart ms',round(1000*(time.monotonic()-recovered)))
             runner.stdin.write('done\n');runner.stdin.flush()
+        if line.strip()=='REMEMBER-DEVICE':
+            initial=owner.rpc('rez/mode',dict(action='permissions'))['items']
+            assert len(initial)==1
+            keep=initial[0]['device']
+            runner.stdin.write('done\n');runner.stdin.flush()
         if line.strip()=='REVOKE-OTHER':
             rows=owner.rpc('rez/mode',dict(action='permissions'))['items']
             assert len(rows)==2 and all(x.get('label')=='Synthetic Phone' for x in rows)
+            # Equal labels have no defined ordering, so retain the original identity.
+            rows.sort(key=lambda row:row['device']!=keep)
+            assert rows[0]['device']==keep
             manager=runpy.run_path(str(release/'client/connections.py'))
             dropped=[]
             class LostReply:
@@ -228,7 +240,7 @@ try:
             for action in ['unpermit','revoke','revoke']:
                 result=manager['command'](action,rows[-1]['device'])
                 assert result['done'] and len(result['remaining'])==(2 if action=='unpermit' else 1)
-                assert result['remaining'][0]==rows[0]
+                assert rows[0] in result['remaining']
             assert dropped
             print('PASS actual panel owner route: unpermit, lost revoke receipt, idempotent revoke and exact readback')
             runner.stdin.write('done\n');runner.stdin.flush()
@@ -237,11 +249,17 @@ try:
             runner.stdin.write('done\n');runner.stdin.flush()
     assert runner.wait(timeout=8)==0
     expected=5 if os.getenv('QA_ROAM')=='1' else 2
+    if os.getenv('QA_PARTS')=='1':
+        expected=2
+        parts=[e['data']['content'] for e in events(all_pages=True) if e['type']=='user/message'][-1]
+        assert [p['type'] for p in parts]==['text','file','image'],[p['type'] for p in parts]
+        assert all('attachment' in p and 'data' not in p for p in parts[1:])
+        print('PASS two durable DSH refs, no raw bytes in journal')
     if os.getenv('QA_CRASH')=='1':expected=3 if os.getenv('QA_SOAK') in ('1','30min') else 1
     requests=[e['data']['source']['rpcId'] for e in events(all_pages=True)
               if e['type']=='user/message' and e['data'].get('source',{}).get('kind')=='user']
     assert len(requests)==len(set(requests))==expected+1
-    print('PASS',expected,'mobile submissions, no duplicates, no owner or model credentials sent to the adapter')
+    print('PASS',expected,'submissions, no duplicates, no owner or model credentials sent to the adapter')
 finally:
     if runner and runner.poll() is None:runner.terminate();runner.wait()
     link.terminate();link.wait()

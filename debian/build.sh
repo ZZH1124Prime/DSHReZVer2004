@@ -47,7 +47,7 @@ python3 -I debian/history.py "$runtime"
 for component in sidebar conversation workspace;do
     "$runtime/bin/node" --check "$runtime/node_modules/@deepseek-ai/dsh-client-ui-$component/lib/client.js"
 done
-for entry in scope posix-state relay link nearby;do "$runtime/bin/node" --check "$runtime/plugins/private-entry/$entry.mjs";done
+for entry in scope attachments posix-state relay link nearby;do "$runtime/bin/node" --check "$runtime/plugins/private-entry/$entry.mjs";done
 "$runtime/bin/node" --check "$runtime/client/preload.cjs"
 "$runtime/bin/node" --check "$runtime/client/authorization.cjs"
 "$runtime/bin/node" --check "$runtime/node_modules/@deepseek-ai/dsh-client-ui-settings-account/lib/client.js"

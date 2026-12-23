@@ -61,8 +61,9 @@ function admit(s,{origin,port}) {
       }
       if(kind==='close'){if(id===stream){stream=null;feed?.terminate();feed=null}return}
       if(kind==='open'){
-        if(typeof cookie!=='string'||!credential.test(cookie)||!Array.isArray(body)||body.length!==2||
-           !body.every((f,i)=>f?.type==='open'&&uuid(f.streamId)&&f.endpoint===contract.subscriptions[i]))throw 0
+        if(typeof cookie!=='string'||!credential.test(cookie)||!Array.isArray(body)||body.length<2||body.length>4||
+           !body.every((f,i)=>f?.type==='open'&&uuid(f.streamId)&&(i<2?f.endpoint===contract.subscriptions[i]:
+             f.endpoint==='session/follow'&&Number.isSafeInteger(f.payload?.args?.completionAfter))))throw 0
         feed?.terminate();stream=id
         const ws=feed=new WebSocket('ws://127.0.0.1:'+port+'/api/remote.mux',{
           headers:{...headers,Origin:origin,Cookie:cookie},handshakeTimeout:7000,

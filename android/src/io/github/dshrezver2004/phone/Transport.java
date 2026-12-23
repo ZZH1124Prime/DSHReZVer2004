@@ -22,7 +22,9 @@ abstract class Transport {
     }
     static final class Reply {
         final int status;final JsonObject body;final String cookie;
-        Reply(int code,JsonObject data,String token){status=code;body=data;cookie=token;}
+        final int units;
+        Reply(int code,JsonObject data,String token){this(code,data,token,0);}
+        Reply(int code,JsonObject data,String token,int size){status=code;body=data;cookie=token;units=size;}
     }
     interface Stream {void start();boolean isOpen();void close();}
     abstract Reply post(String route,JsonObject packet,boolean auth)throws IOException;
@@ -70,7 +72,7 @@ final class PrivateHttps extends Transport {
                 }
             }
             JsonObject body=JsonParser.parseString(buf.toString("UTF-8")).getAsJsonObject();
-            return new Reply(status,body,auth?"":remoteCookie(c.getHeaderFields()));
+            return new Reply(status,body,auth?"":remoteCookie(c.getHeaderFields()),buf.size());
         }finally{Arrays.fill(payload,(byte)0);c.disconnect();}
     }
     Stream feed(JsonArray frames,Consumer<JsonObject> receive,Runnable lost)throws IOException {

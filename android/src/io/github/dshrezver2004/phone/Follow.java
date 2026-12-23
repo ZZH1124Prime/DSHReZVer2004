@@ -10,6 +10,11 @@ final class Follow implements AutoCloseable {
     static final class Part {
         final String key,body,thought;
         final boolean user,receipt;
+        int noteSize,units;long seq=-1;
+        // Immutable event sequence numbers, or local turn offsets. -1 denotes a live attempt.
+        final java.util.List<Long> notes=new java.util.ArrayList<>();
+        boolean hasNote(){return !notes.isEmpty()||!thought.isEmpty();}
+        Part ref(long seq){notes.add(seq);return this;}
         Part(String key,boolean user,String body,String thought){
             this(key,user,body,thought,false);
         }
@@ -36,8 +41,14 @@ final class Follow implements AutoCloseable {
                 if("text".equals(type))body.append(text(block,"text"));
                 if(!user&&"reasoning".equals(type))reason.append(text(block,"text"));
             }
-            if(body.length()+reason.length()==0)return null;
-            return new Part("e"+e.get("seq").getAsLong(),user,body.toString(),reason.toString());
+            long seq=e.get("seq").getAsLong();
+            Part part=new Part("e"+seq,user,body.toString(),reason.toString());part.seq=seq;
+            if(msg.has("length"))part.units=msg.get("length").getAsInt();
+            if(!user&&flag(msg,"summary",true)){
+                part.ref(seq);
+                if(msg.has("noteSize"))part.noteSize=msg.get("noteSize").getAsInt();
+            }
+            return body.length()==0&&!part.hasNote()?null:part;
         }
     }
     static final class Approval {
@@ -54,15 +65,18 @@ final class Follow implements AutoCloseable {
         void pending(Approval approval);
         void sync();
         void lost();
+        default void completed(long seq){}
+        default void other(String route,long seq,boolean done){}
+        default void ready(long cursor){}
     }
     /** Match only publicly presented text/reasoning blocks. No replay metadata, signatures, or tool arguments. */
     static final class Fold {
-        String attempt="";
+        String attempt="";boolean thin;
         long next,revision=-1;
         final StringBuilder body=new StringBuilder(),reason=new StringBuilder();
         private String lastText="",lastSummary="";
         void reset(String id){
-            attempt=id;body.setLength(0);reason.setLength(0);next=0;
+            attempt=id;thin=false;body.setLength(0);reason.setLength(0);next=0;
             lastText=lastSummary="";
             if(body.capacity()>65536)body.trimToSize();
             if(reason.capacity()>65536)reason.trimToSize();
@@ -72,9 +86,14 @@ final class Follow implements AutoCloseable {
             // thought block again while subsequent answer fragments stream in.
             if(lastText.length()!=body.length())lastText=body.toString();
             if(lastSummary.length()!=reason.length())lastSummary=reason.toString();
-            return new Part("a"+attempt,false,lastText,lastSummary);
+            Part p=new Part("a"+attempt,false,lastText,thin?"":lastSummary);
+            return thin?p.ref(-1):p;
         }
         void add(String type,String delta) {
+            if("summary-ref".equals(type)){
+                if(!thin&&!delta.isEmpty()){thin=true;reason.append('1');}
+                return;
+            }
             StringBuilder dst;
             if("text-delta".equals(type)||"text-chunks".equals(type))dst=body;
             else if("reasoning-delta".equals(type)||"reasoning-chunks".equals(type))dst=reason;
@@ -110,7 +129,8 @@ final class Follow implements AutoCloseable {
     }
     private final String sid,route,stream=UUID.randomUUID().toString(),events=UUID.randomUUID().toString();
     private final Fold fold=new Fold();
-    private final Listener listener;
+    private volatile Listener listener;
+    void handoff(Listener next){listener=next;if(approval!=null)next.pending(approval);}
     private final Transport.Stream socket;
     private String client="";
     private volatile boolean closed;
@@ -131,15 +151,42 @@ final class Follow implements AutoCloseable {
     private long lastEmit;
     private int emitted;
     private final long opening;
-    Follow(Host h,Snapshot seen,Listener target) throws IOException {
+    private final java.util.Map<String,String> waiting=new java.util.HashMap<>();
+    private static final java.util.LinkedHashMap<String,Long> pendingEnd=new java.util.LinkedHashMap<>();
+    static synchronized void retain(String route,long cursor){
+        pendingEnd.put(route,cursor);
+        while(pendingEnd.size()>2)pendingEnd.remove(pendingEnd.keySet().iterator().next());
+    }
+    static synchronized void drop(String route){pendingEnd.remove(route);}
+    private void previous(Host h,JsonArray frames){
+        if(!h.state.completionV1||!h.ticket.isEmpty())return;
+        String prefix=h.state.route("");
+        synchronized(Follow.class){
+            pendingEnd.remove(route);
+            for(java.util.Map.Entry<String,Long> old:pendingEnd.entrySet()){
+                if(!old.getKey().startsWith(prefix))continue;
+                String id=UUID.randomUUID().toString();waiting.put(id,old.getKey());
+                JsonObject view=obj("address",obj("kind","session","sessionId",old.getKey().substring(prefix.length())),
+                                   "assistantStream",false,"maxMessages",4);
+                frames.add(obj("type","open","streamId",id,"endpoint","session/follow",
+                    "payload",obj("args",obj("request",view,"completionAfter",old.getValue()))));
+            }
+        }
+    }
+    Follow(Host h,Snapshot seen,Listener target) throws IOException {this(h,seen,target,false,"");}
+    Follow(Host h,Snapshot seen,Listener target,boolean thin,String note) throws IOException {
         if(!h.state.paired()||!h.state.route(seen.id).equals(seen.route)||!seen.id.equals(h.state.sid))throw new Failure("请重新选择会话。");
         sid=seen.id;route=seen.route;opening=seen.cursor;listener=target;
         JsonArray frames=new JsonArray();
         JsonObject request=obj("address",obj("kind","session","sessionId",sid),"assistantStream",true,"maxMessages",12);
-        JsonObject packet=obj("args",obj("request",request));
+        JsonObject args=obj("request",request);
+        if(thin&&h.state.summaryV1)args.addProperty("thin",true);
+        if(thin&&h.state.summaryV1&&!note.isEmpty())args.addProperty("note",note);
+        JsonObject packet=obj("args",args);
         if(!h.ticket.isEmpty())packet.addProperty("ticket",h.ticket);
         frames.add(obj("type","open","streamId",stream,"endpoint","session/follow","payload",packet));
         frames.add(obj("type","open","streamId",events,"endpoint","$events","payload",obj("args",obj())));
+        previous(h,frames);
         socket=Transport.forState(h.state).feed(frames,msg->{
             try{if(!closed)receive(msg);}catch(RuntimeException problem){disconnect();}
         },this::disconnect);
@@ -159,6 +206,14 @@ final class Follow implements AutoCloseable {
     boolean current(Approval a){return !closed&&socket.isOpen()&&a!=null&&a==approval&&sid.equals(a.agent);}
     private void receive(JsonObject msg){
         String id=text(msg,"streamId");
+        if(waiting.containsKey(id)){
+            JsonObject x=child(msg,"value");
+            if("item".equals(text(msg,"type"))&&"settled".equals(text(x,"type"))&&x.has("seq")){
+                String ended=waiting.remove(id);drop(ended);
+                listener.other(ended,x.get("seq").getAsLong(),flag(x,"done",true));
+            }
+            return;
+        }
         if(!events.equals(id)&&!stream.equals(id))return;
         if(!"item".equals(text(msg,"type"))){disconnect();return;}
         JsonObject value=child(msg,"value");
@@ -177,7 +232,8 @@ final class Follow implements AutoCloseable {
         if("snapshot".equals(type)){
             fold.begin(child(value,"assistantStream"));emitted=fold.body.length()+fold.reason.length();lastEmit=0;
             if(!fold.attempt.isEmpty()){running=true;listener.update(fold.current(),"正在生成");}
-            ready=true;
+            ready=true;listener.ready(value.get("cursor").getAsLong());
+            if(value.has("last")&&value.get("last").getAsLong()>opening)listener.completed(value.get("last").getAsLong());
             if(value.get("cursor").getAsLong()!=opening)listener.sync();
         }else if("assistant-stream".equals(type)){
             JsonObject f=child(value,"frame");
@@ -203,7 +259,11 @@ final class Follow implements AutoCloseable {
             JsonObject e=child(value,"event");
             String kind=text(e,"type");
             if("turn/start".equals(kind)){running=true;listener.sync();}
-            else if("turn/end".equals(kind)){running=false;listener.sync();}
+            else if("turn/end".equals(kind)){
+                running=false;drop(route);
+                if("completed".equals(text(child(child(e,"data"),"reason"),"kind"))&&e.has("seq"))listener.completed(e.get("seq").getAsLong());
+                listener.sync();
+            }
             else if("assistant/message".equals(kind)||"user/message".equals(kind))listener.sync();
             else if(kind.startsWith("tool/"))listener.update(null,kind.endsWith("end")?"工具执行完成":"工具执行中");
             else if("approval/decided".equals(kind)){approval=null;listener.pending(null);listener.sync();}

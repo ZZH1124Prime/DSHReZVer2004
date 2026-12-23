@@ -24,6 +24,10 @@ public class Smoke {
         throw new AssertionError("not idle");
     }
     static final class Observer implements Follow.Listener {
+        volatile String prior="";
+        volatile long completedSeq=-1;
+        public void completed(long seq){completedSeq=seq;}
+        public void other(String route,long seq,boolean done){if(done)prior=route;}
         final List<Follow.Part> data=Collections.synchronizedList(new ArrayList<>());
         volatile boolean lost;
         public void update(Follow.Part live,String status){if(live!=null)data.add(live);}
@@ -145,7 +149,9 @@ public class Smoke {
         System.out.println("PASS live public summary / answer, reconnect baseline with same attempt");
         Host.Snapshot next=finished(h,id);
         stream.close();
-        check(next.parts.get(next.parts.size()-1).thought.endsWith("摘要二"));
+        Follow.Part note=next.parts.get(next.parts.size()-1);
+        if(h.state.summaryV1)check(note.thought.isEmpty()&&note.notes.size()==1&&h.summary(id,note.notes.get(0)).endsWith("摘要二"));
+        else check(note.thought.endsWith("摘要二"));
         check(transcript(next).contains("Android 一")&&next.cursor>seen.cursor);
         try{h.submit(seen,"旧会话副本",false);throw new AssertionError();}catch(Host.Failure expected){}
         System.out.println("PASS list, correct history and continuation, stale view rejected");

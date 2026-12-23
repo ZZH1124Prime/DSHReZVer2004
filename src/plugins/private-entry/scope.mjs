@@ -8,6 +8,7 @@ import {hostname} from 'node:os'
 import {publish,readPrivate} from './posix-state.mjs'
 import {Admission,Capacity,policy as limits} from './admission.mjs'
 import {book,append,eligible} from './providers.mjs'
+import * as uploads from './attachments.mjs'
 const admission=new Admission()
 export function ready(){return Boolean(directory().epoch)}
 let identity
@@ -29,7 +30,7 @@ function hostId(){
 function capabilities(d){
   const canTakeover=permitted(d.device)
   if(canTakeover&&!d.challenge)d.challenge=randomUUID()
-  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,maxDevices:limits.devices,retries:limits.retries,features:['installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','providers-v1','model','title'],
+  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,maxDevices:limits.devices,retries:limits.retries,features:['completion-v1','search-v1','summary-v1','attachments-v1','installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','providers-v1','model','title'],
     ...(process.env.DSHREZ_LINKS?{transport:{version:1,mode:process.env.DSHREZ_LINKS}}:{}),
     ...(process.env.DSHREZ_RELAY?{relay:process.env.DSHREZ_RELAY}:{}),
     canTakeover,challenge:canTakeover?d.challenge:undefined}
@@ -64,7 +65,7 @@ export function revoke(fingerprint){
   const d=devices.get(fingerprint)
   if(!d)return
   devices.delete(fingerprint)
-  d.revoked=true;admission.detach(d);end(d);d.receipts.clear()
+  d.revoked=true;uploads.discard(d);admission.detach(d);end(d);d.receipts.clear()
 }
 export function pair(login){
   const key=login.fingerprint
@@ -120,6 +121,10 @@ function event(e){
     if(user&&data.source?.kind!=='user')return {type:'other',seq}
     const blocks=(user?data:data.message)?.content??[]
     const content=blocks.filter(x=>x.type==='text'||(!user&&x.type==='reasoning')).map(({type,text})=>({type,text}))
+    if(user)for(const b of blocks)if(b.type==='image'||b.type==='file'){
+      const label=String(b.attachment?.name|| (b.type==='image'?'图片':'文件')).split(/[\\/]/).pop().replace(/[\p{Cc}\p{Cf}]/gu,'').slice(0,180)
+      content.push({type:'text',text:(content.length?'\n':'')+'📎 '+label})
+    }
     safe=user?{source:{kind:'user',rpcId:data.source.rpcId},content}:{message:{content}}
   }else if(type==='turn/end')safe={reason:{kind:data.reason?.kind}}
   else if(type.startsWith('tool/'))safe={unknown:JSON.stringify(data)?.includes('TOOL_OUTCOME_UNKNOWN')?'TOOL_OUTCOME_UNKNOWN':undefined}
@@ -139,7 +144,9 @@ function safeResult(method,v){
       agentAvailable:x.agentAvailable,projections:{values:{title:title(x.projections?.values)||title(x)}}}))}
     case 'session/projections':{
       const boxes=v.values?.inbox?.queues??v.values?.inbox
-      return {kind:v.kind,asOfSeq:v.asOfSeq,values:{inbox:{'next-turn':pending(boxes?.['next-turn']),'next-step':pending(boxes?.['next-step'])}}}
+      const m=v.values?.modelSelection?.next??v.values?.modelSelection?.lastUsed
+      const model=m&&eligible(m.provider,m.model)?{provider:m.provider,id:m.model}:undefined
+      return {kind:v.kind,asOfSeq:v.asOfSeq,values:{model,inbox:{'next-turn':pending(boxes?.['next-turn']),'next-step':pending(boxes?.['next-step'])}}}
     }
     case 'session/page':return {hasMore:v.hasMore,records:v.records.filter(r=>r.type==='event').map(r=>({type:'event',event:event(r.event)}))}
     case 'session/state':return {cursor:v.cursor,running:v.running,active:v.active,queue:pending(v.queue),
@@ -165,8 +172,10 @@ function check(method,args){
   if(method==='session/prompt'){
     requireThat(shape(r,'sessionId','requestId','content','mode')&&r.mode==='queue'&&typeof r.requestId==='string'&&
       /^rez-v1\.-?\d{1,16}\.android-/.test(r.requestId)&&uuid(r.requestId.split('.android-')[1])&&r.requestId.endsWith(r.requestId.split('.android-')[1])&&r.requestId.length<80&&
-      Array.isArray(r.content)&&r.content.length===1&&shape(r.content[0],'type','text')&&r.content[0].type==='text'&&
-      typeof r.content[0].text==='string'&&r.content[0].text.trim()&&r.content[0].text.length<=32000)
+      Array.isArray(r.content)&&r.content.length>0&&r.content.length<=5&&
+      r.content.filter(x=>x?.type==='file').length<=4&&r.content.every((x,i)=>
+        x?.type==='text'?i===0&&shape(x,'type','text')&&typeof x.text==='string'&&x.text.trim()&&x.text.length<=32000:
+          x?.type==='file'&&shape(x,'type','upload')&&uuid(x.upload)))
   }else requireThat(['session/state','session/projections','session/cancel'].includes(method)&&shape(r,'sessionId'))
   return r.sessionId
 }
@@ -178,17 +187,22 @@ export function approveFrame(peer,frame){
   const d=phones.get(peer)
   return !d||(!d.revoked&&d.visible.has(frame.agentId)&&frame.event==='approval/request'&&streamAllowed(d,frame.agentId))
 }
-function publicFrame(f){
-  if(f.type==='event')return {type:'event',event:event(f.event)}
+// A collapsed phone view must not transfer the native UI's public notes.
+// Sequence, stream revision and index stay intact so gaps remain detectable.
+function publicFrame(f,thin=false){
+  if(f.type==='event')return {type:'event',event:thin&&f.event.type!=='turn/end'?{type:f.event.type,seq:f.event.seq}:event(f.event)}
   if(f.type==='snapshot'){
     const a=f.assistantStream?.activeAttempt
-    const stream=a?.stream?.filter(x=>['text-chunks','reasoning-chunks'].includes(x.type)).map(({type,texts})=>({type,texts}))
-    return {type:f.type,cursor:f.cursor,assistantStream:{revision:f.assistantStream?.revision,
+    const stream=a?.stream?.filter(x=>['text-chunks','reasoning-chunks'].includes(x.type)).map(({type,texts})=>
+      thin&&type==='reasoning-chunks'?{type:'summary-ref',texts:texts.some(Boolean)?['1']:[]}:{type,texts})
+    const last=thin?f.records?.filter(r=>r.type==='event'&&r.event.type==='turn/end'&&r.event.data.reason?.kind==='completed').at(-1)?.event.seq:undefined
+    return {type:f.type,cursor:f.cursor,last,assistantStream:{revision:f.assistantStream?.revision,
       activeAttempt:a?{attemptId:a.attemptId,nextIndex:a.nextIndex,stream}:undefined}}
   }
   if(f.type==='assistant-stream'){
     const {type,revision,attemptId,index,chunk,outcome}=f.frame
     return {type:f.type,frame:{type,revision,attemptId,index,outcome:{kind:outcome?.kind},chunk:
+      thin&&chunk?.type==='reasoning-delta'?{type:'summary-ref',text:chunk.text?'1':''}:
       ['text-delta','reasoning-delta'].includes(chunk?.type)?{type:chunk.type,text:chunk.text}:{type:'other'}}}
   }
   if(f.type==='ready')return {type:'ready',clientId:f.clientId}
@@ -205,21 +219,32 @@ export async function* stream(peer,endpoint,payload,open){
   admission.attach(d)
   requireThat(shape(payload,'args')||shape(payload,'args','ticket'))
   let sid
+  const observing=shape(payload.args,'request','completionAfter')&&integer(payload.args.completionAfter)
   if(endpoint==='session/follow'){
     const r=payload.args?.request
-    requireThat(shape(payload.args,'request')&&shape(r,'address','assistantStream','maxMessages')&&address(r.address)&&
-      r.assistantStream===true&&pageLimit(r.maxMessages))
+    requireThat((observing||shape(payload.args,'request')||(shape(payload.args,'request','thin')||
+        shape(payload.args,'request','thin','note')&&validId(payload.args.note))&&payload.args.thin===true)&&shape(r,'address','assistantStream','maxMessages')&&address(r.address)&&
+      (observing?r.assistantStream===false&&r.maxMessages===4:r.assistantStream===true&&pageLimit(r.maxMessages)))
     sid=r.address.sessionId;requireThat(d.visible.has(sid));validTicket(d,sid,payload.ticket)
     requireThat(d.streams.size<4&&(d.streams.get(sid)??0)<3)
     d.streams.set(sid,1+(d.streams.get(sid)??0))
   }else requireThat(endpoint==='$events'&&shape(payload.args))
   try{
-    const source=await open({args:payload.args})
+    const source=await open({args:observing?{request:{address:payload.args.request.address,maxMessages:4}}:sid?{request:payload.args.request}:payload.args})
     for await(const frame of source){
       if(d.revoked||peer.signal.aborted)break
       if(sid){requireThat(d.visible.has(sid));validTicket(d,sid,payload.ticket)}
       if(frame.type==='waterfall'&&!approveFrame(peer,frame))continue
-      const clean=publicFrame(frame)
+      if(observing){
+        // No assistant data, other messages or approval routes on a previous
+        // session. Release this subscription at its first terminal event.
+        const events=frame.type==='snapshot'?frame.records:frame.type==='event'?[frame]:[]
+        const end=events.find(x=>x.type==='event'&&x.event.type==='turn/end'&&x.event.seq>payload.args.completionAfter)
+        if(end){yield {type:'settled',seq:end.event.seq,done:end.event.data.reason?.kind==='completed'};return}
+        continue
+      }
+      const attempt=frame.frame?.attemptId??frame.assistantStream?.activeAttempt?.attemptId
+      const clean=publicFrame(frame,payload.args.thin===true&&(!attempt||payload.args.note!==attempt))
       if(clean)yield clean
     }
   }catch{throw new Error('Private stream closed')}
@@ -420,6 +445,60 @@ function workspaces(gateway,rows){
 async function mode(a,d,call,peer,signal,gateway){
   const {action,sid,id}=a
   if(action==='capabilities'){requireThat(shape(a,'action'));return capabilities(d)}
+  if(action==='search'){
+    requireThat(shape(a,'action','query','offset','count')&&typeof a.query==='string'&&a.query.length<=500&&
+      a.query.trim()&&!a.query.includes('\0')&&integer(a.offset)&&a.offset>=0&&integer(a.count)&&a.count>0&&a.count<=40&&!current(d))
+    const query=a.query.trim(),needle=query.toLowerCase()
+    // Mirror the native sidebar: title/workspace matches precede authorized
+    // message excerpts. Do not enable a disabled DSH index or load its journals.
+    const archived=new Set(gateway.ctx.get('workspaceRegistry').archivedSessionIds??[])
+    const all=safeResult('session/list',await call('session/list',{_request:{}})).items.filter(x=>!archived.has(x.sessionId))
+    const labels=new Map()
+    for(const w of gateway.ctx.get('workspaceRegistry').list())
+      for(const id of w.sessionIds)labels.set(id,String(w.title??'').slice(0,100))
+    const pool=new Map(all.map(row=>[row.sessionId,row]))
+    const fuzzy=value=>{
+      let pos=0
+      for(const c of value.toLowerCase())if(c===needle[pos]&&++pos===needle.length)return true
+      return false
+    }
+    const order=new Map()
+    for(const row of all.sort((l,r)=>r.updatedAt-l.updatedAt)){
+      const id=row.sessionId
+      if(fuzzy(title(row.projections.values))||fuzzy(labels.get(id)||'')||id.toLowerCase().includes(needle))order.set(id,row)
+    }
+    let titleOnly=false,capped=false
+    try{
+      const hits=await call('session/search',{request:{query}})
+      capped=!!hits.hasMore
+      for(const hit of hits.items){
+        const row=pool.get(hit.sessionId)
+        if(!row)continue
+        row.snippet=String(hit.snippet??'').slice(0,400)
+        order.set(hit.sessionId,row)
+      }
+    }catch{titleOnly=true}
+    requireThat(!signal.aborted&&!peer.signal.aborted&&!d.revoked&&!current(d))
+    return {items:Array.from(order.values()).slice(a.offset,a.offset+a.count),more:order.size>a.offset+a.count,titleOnly,capped}
+  }
+  if(action==='draft-models'){
+    requireThat(shape(a,'action')&&permitted(d.device)&&!current(d))
+    const {providers}=await book(call,option)
+    requireThat(!signal.aborted&&!peer.signal.aborted&&!d.revoked&&permitted(d.device))
+    return {providers}
+  }
+  if(['attachment','chunk','discard'].includes(action)){
+    requireThat(uuid(id)&&validId(sid)&&d.visible.has(sid)&&!current(d)?.accepted)
+    const keys=action==='attachment'?['name','mime','size','sha256']:action==='chunk'?['offset','chunk']:[]
+    requireThat(shape(a,'action','sid','id',...keys))
+    return uploads.stage(d,a,gateway.ctx.get('fileUploads'),signal,async()=>{
+      const p=(await call('session/projections',{request:{sessionId:sid}})).values?.modelSelection
+      const selected=p?.next??p?.lastUsed
+      if(!selected)return false
+      const meta=await gateway.ctx.get('llm').resolveModelInfo(selected.provider,selected.model)
+      return meta.inputModalities?.includes('image')===true
+    })
+  }
   if(action==='installation'){
     // This opaque, per-host value never grants access or renews a credential.
     // Only an already admitted signed device may retire its own prior grants.
@@ -596,15 +675,48 @@ function mobileCatalog(rows,query) {
   ordered.sort((a,b)=>b.updatedAt-a.updatedAt||(a.sessionId>b.sessionId?1:a.sessionId<b.sessionId?-1:0))
   return {items:ordered.slice(0,query.count),more:ordered.length>query.count}
 }
+// Use the same UTF-16 segment boundaries as the existing mobile long-answer
+// reader. Do not cut surrogate pairs. Immutable native records remain intact.
+const piece=6144
+function segment(text,index) {
+  const cut=n=>n>0&&n<text.length&&/[\uDC00-\uDFFF]/.test(text[n])?n-1:n
+  requireThat(index>=0&&index*piece<text.length)
+  return text.slice(cut(index*piece),cut((index+1)*piece))
+}
 function compactPage(result,view) {
+  if(view.segment!==undefined){
+    const hit=result.records.find(({event:e})=>e.seq===view.seq&&['assistant/message','user/message'].includes(e.type))
+    requireThat(hit)
+    const m=hit.event.data.message??hit.event.data
+    const text=m.content.filter(b=>b.type==='text').map(b=>b.text).join('')
+    return {seq:view.seq,length:text.length,body:segment(text,view.segment)}
+  }
+  if(view.note!==undefined){
+    const hit=result.records.find(({event:e})=>e.seq===view.note&&e.type==='assistant/message')
+    requireThat(hit)
+    return {seq:view.note,summary:hit.event.data.message.content.filter(x=>x.type==='reasoning').map(x=>x.text).join('')}
+  }
   // Event numbers in a committed session are immutable. Elide message
   // text already held by this reader, but always return control events.
   for(const {event:e} of result.records){
     if(e.type!=='user/message'&&e.type!=='assistant/message')continue
-    if(view.check||e.seq<=view.since){
+    if(view.check||e.seq<=view.since&&e.seq>=(view.from??0)){
       if(e.type==='user/message')e.data.content=[]
       else e.data.message.content=[]
       e.cached=true
+    }else if(view.thin&&e.type==='assistant/message'){
+      const m=e.data.message
+      m.summary=m.content.some(b=>b.type==='reasoning'&&b.text)
+      if(m.summary)m.noteSize=m.content.reduce((n,b)=>n+(b.type==='reasoning'?b.text?.length||0:0),0)
+      m.content=m.content.filter(b=>b.type!=='reasoning')
+    }
+    if(!e.cached&&view.preview){
+      const m=e.data.message??e.data
+      const text=m.content.map(b=>b.text).join('')
+      if(text.length>piece){
+        m.length=text.length
+        m.content=[{type:'text',text:segment(text,Math.ceil(text.length/piece)-1)}]
+      }
     }
   }
   return result
@@ -643,7 +755,13 @@ export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
     }
     const query=endpoint==='session/list'&&shape(a,'_request')&&shape(a._request,'catalog')?a._request.catalog:null
     const window=endpoint==='session/page'&&shape(a,'request','window')?a.window:null
-    if(window)requireThat(shape(window,'since','check')&&integer(window.since)&&typeof window.check==='boolean')
+    if(window)requireThat(
+      ((shape(window,'since','check')||(shape(window,'since','check','thin')||(shape(window,'since','check','thin','preview')||shape(window,'since','check','thin','preview','from')&&integer(window.from))&&window.preview===true)&&window.thin===true)
+        &&integer(window.since)&&typeof window.check==='boolean')||
+      (shape(window,'seq','segment')&&integer(window.seq)&&window.seq>=0&&window.seq===a.request.throughSeq&&
+        integer(window.segment)&&window.segment>=0&&a.request.maxMessages===1&&a.request.beforeSeq===undefined)||
+      (shape(window,'note')&&integer(window.note)&&window.note>=0&&window.note===a.request.throughSeq&&
+        a.request.maxMessages===1&&a.request.beforeSeq===undefined))
     const native=query?{_request:{}}:window?{request:a.request}:a
     const sid=check(endpoint,native)
     if(sid)requireThat(d.visible.has(sid))
@@ -652,7 +770,21 @@ export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
       if(Date.now()>d.editReset||!d.editReset){d.edits=0;d.editReset=Date.now()+10000}
       requireThat(++d.edits<=10)
     }
-    const v=await inCall.run({d,signal,peer,id:payload.ticket,sid},()=>call(endpoint,native))
+    const binding=endpoint==='session/prompt'&&native.request.content.some(x=>x.type==='file')?uploads.bind(d,native.request):null
+    let v
+    try{
+      v=await inCall.run({d,signal,peer,id:payload.ticket,sid},()=>call(endpoint,binding?{request:binding.request}:native))
+      // A tool-heavy answer can span many events. Read a wider native
+      // window *here* only if needed to include at least two completed turns.
+      if(window?.preview&&!native.request.beforeSeq){
+        let n=native.request.maxMessages
+        while(v.hasMore&&n<220&&v.records.filter(r=>r.type==='event'&&r.event.type==='turn/end').length<2){
+          requireThat(!signal.aborted&&!d.revoked&&d.visible.has(sid));validTicket(d,sid,payload.ticket)
+          n=Math.min(220,n*2)
+          v=await call(endpoint,{request:{...native.request,maxMessages:n}})
+        }
+      }
+    }finally{binding?.release(v?.accepted===true)}
     if(sid)validTicket(d,sid,payload.ticket)
     const safe=safeResult(endpoint,v)
     if(endpoint==='session/list'){

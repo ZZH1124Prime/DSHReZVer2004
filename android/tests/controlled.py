@@ -32,6 +32,11 @@ with tempfile.TemporaryDirectory(prefix='rez-android-') as tmp:
     origin='https://'+host
     (td/'private-entry.json').write_text(json.dumps({'enabled':True,'private_https_root':origin,'approved_host':host}))
     plan=runpy.run_path(str(release/'runtime/loader.py'))['load'](release,td)
+    if os.getenv('QA_PARTS') and os.getenv('QA_INDEX'):
+        # Isolated in-memory fixture only. Never alter the operator's indexing policy.
+        search=td/'index.patch.yml'
+        search.write_text("- id: session-query-sqlite\n  config:\n    path: ':memory:'\n    openAt: first-search\n")
+        plan['patches']=[*plan['patches'],str(search)]
     work=td/'workspace'
     work.mkdir()
     env=dict(HOME=tmp,DSHREZ_DESKTOP_SELECTION=str(td/'test-desktop/.local/state/dshrezver2004/desktop/selected-session.v1'),DSH_HOME=str(td/'home'),PATH=str(release/'bin')+':/usr/bin:/bin',LANG='zh_CN.UTF-8',

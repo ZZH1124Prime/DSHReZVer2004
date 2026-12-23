@@ -49,7 +49,7 @@ final class Vault implements DeviceSpace.Storage,BlueStore.Sealed {
         }catch(Exception e){throw new Host.Failure("安全存储不可读，请先在电脑撤销设备并核实会话。");}
     }
     public void delete()throws IOException{
-        if(binding==null||!file.getBaseFile().getName().matches("blue[.][0-9a-f-]{36}[.][0-9]+"))throw new IOException();
+        if(binding==null||!file.getBaseFile().getName().matches("blue[.][0-9a-f-]{36}[.][0-9]+([.]summary)?"))throw new IOException();
         file.delete();if(file.getBaseFile().exists())throw new IOException();
     }
     public synchronized void write(Object s)throws IOException{

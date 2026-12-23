@@ -27,6 +27,7 @@ def snapshot(apk):
     if int(code)>=8:expected+=['android.permission.BLUETOOTH','android.permission.BLUETOOTH_CONNECT']
     if int(code)>=16:expected+=['android.permission.BLUETOOTH_ADMIN','android.permission.ACCESS_COARSE_LOCATION','android.permission.ACCESS_FINE_LOCATION','android.permission.BLUETOOTH_SCAN']
     if int(code)>=17:expected+=['android.permission.POST_NOTIFICATIONS']
+    if int(code)>=21:expected+=['android.permission.FOREGROUND_SERVICE','android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE','android.permission.FOREGROUND_SERVICE_DATA_SYNC','android.permission.CHANGE_WIFI_MULTICAST_STATE']
     check(re.findall(r"uses-permission: name='([^']+)'",info)==expected,'Unexpected permissions')
     xml=output('aapt','dump','xmltree',apk,'AndroidManifest.xml')
     check('sharedUserId' not in xml,'Unexpected Android identity')

@@ -5,6 +5,70 @@ import java.util.Arrays;import java.util.UUID;
 import static io.github.dshrezver2004.phone.Smoke.*;
 /** Real signed-admission path with a loopback carrier substitute. No physical radios. */
 public final class LinkCheck {
+    static void attachmentRound(Host h,String id)throws Exception{
+        Host.Snapshot seen=finished(h,id);
+        check(h.state.attachmentsV1&&h.state.summaryV1&&h.state.searchV1);
+        check(h.rpc("rez/mode",Host.obj("action","draft-models")).has("providers"));
+        System.out.println("Synthetic Host selection "+seen.provider+" "+seen.model);
+        Parts.FilePart note=new Parts.FilePart("接收记录-测试.txt",("合成内容"+new String(new char[1100000]).replace((char)0,'1')).getBytes("UTF-8"));
+        Parts.FilePart picture=new Parts.FilePart("测试图.png",java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="));
+        check(h.rpc("rez/mode",note.meta(id)).get("offset").getAsInt()==0);
+        check(h.rpc("rez/mode",note.part(id,0)).get("offset").getAsInt()==Parts.CHUNK);
+        Nearby.idle();h=reopen();h.identify();
+        check(h.rpc("rez/mode",note.meta(id)).get("offset").getAsInt()==Parts.CHUNK);
+        try{h.rpc("rez/mode",note.part(id,0));throw new AssertionError("duplicate offset");}catch(Host.Failure ok){}
+        System.out.println("PASS interrupted upload resumed on authenticated byte offset; stale offset refused");
+        try{
+            h.submit(seen,"取消",true,Arrays.asList(note,picture),()->false);throw new AssertionError("canceled upload sent");
+        }catch(InterruptedIOException cancelled){check(!h.state.uncertain());}
+        try{h.rpc("rez/mode",note.meta("unknown-session"));throw new AssertionError("wrong session");}
+        catch(Host.Failure expected){}
+        Observer remote=new Observer();
+        try(Follow feed=new Follow(h,seen,remote,true,"")){
+            feed.start();Thread.sleep(250);desktop("DESKTOP-MESSAGE");remote.waitFor(1);
+            check(!remote.lost&&remote.data.get(0).thought.isEmpty());
+        }
+        try{h.submit(seen,"outdated phone",true);throw new AssertionError("competing prompt");}
+        catch(Host.Failure expected){check(!h.state.uncertain());}
+        seen=finished(h,id);check(transcript(seen).contains("电脑端的新问题"));
+        com.google.gson.JsonObject hits=h.rpc("rez/mode",Host.obj("action","search","query","电脑端的新问题","offset",0,"count",20));
+        System.out.println("Native search: titleOnly="+hits.get("titleOnly")+" rows="+hits.getAsJsonArray("items").size());
+        if("1".equals(System.getenv("QA_INDEX")))check(hits.getAsJsonArray("items").size()==1&&!Host.flag(hits,"titleOnly",true));
+        int fetched=0;
+        for(Follow.Part b:seen.parts){
+            check(b.thought.isEmpty());
+            for(long seq:b.notes){check(!h.summary(id,seq).isEmpty());fetched++;}
+        }
+        check(fetched>0);
+        System.out.println("PASS collapsed remote history, separately fetched summaries="+fetched);
+        System.out.println("PASS remote subscription got desktop turn, competing stale submit rejected with no mutation");
+        h.submit(seen,"附件测试",true,Arrays.asList(note,picture),()->true);
+        Host.Snapshot after=finished(h,id);
+        check(transcript(after).contains("接收记录-测试.txt")&&transcript(after).contains("测试图.png"));
+        try{h.submit(seen,"附件测试",true);throw new AssertionError("stale");}catch(Host.Failure ok){}
+        check(!h.state.uncertain());
+        Host.Snapshot current=h.read(id,1);int count=1;
+        while(current.more&&count++<20){
+            long bound=current.first;
+            current=new HistorySource.Remote(h).earlier(after,1,bound);
+            check(current.first>=0&&current.first<bound);
+        }
+        check(count>=3&&!current.more);
+        System.out.println("PASS one RPC per cursor to the original message: "+count+" pages");
+        System.out.println("PASS file and image receipts delivered to native prompt once; names recovered");
+        check(h.state.completionV1);
+        String route=h.state.route(id);
+        Follow.retain(route,seen.cursor);
+        check(h.newConversation(true));
+        Host.Snapshot empty=h.read(h.state.sid,6);
+        Observer completion=new Observer();
+        try(Follow events=new Follow(h,empty,completion,true,"")){
+            events.start();
+            for(int i=0;i<100&&completion.prior.isEmpty();i++)Thread.sleep(30);
+            check(route.equals(completion.prior)&&!completion.lost&&completion.data.isEmpty());
+        }
+        System.out.println("PASS separate completion-only subscription caught a missed end for the previous session without content");
+    }
     static void guards(Host h,Nearby.Connector normal,String lan)throws Exception{
         Nearby.idle();
         Nearby.lan=a->{throw new javax.net.ssl.SSLHandshakeException("fixture");};
@@ -225,6 +289,9 @@ public final class LinkCheck {
         h.selectPath(bt);h.selectPath(lan);guards(h,normal,lan);
         h=reopen();h.identify();String id=Host.text(h.list().get(0),"sessionId");
         h.state.sid=id;h.save();
+        if("1".equals(System.getenv("QA_PARTS"))){
+            h.selectPath(bt);attachmentRound(h,id);System.exit(0);
+        }
         if("1".equals(System.getenv("QA_ROAM"))){
             roaming(h,id,lan,info.relay,args[3],normal);System.exit(0);
         }
@@ -309,7 +376,27 @@ public final class LinkCheck {
                 Host.Snapshot older=fetch.get(40,java.util.concurrent.TimeUnit.SECONDS);
                 check(!active.lost&&probe<1200&&millis(began)>13000&&older.parts.get(older.parts.size()-1).body.equals(expectedBody));
                 System.out.println("PASS simulated RFCOMM page bytes "+expectedBody.getBytes("UTF-8").length+" ms "+millis(began)+" simultaneous live ms "+probe);
+                Host viewer=new Host(same.state.reader(),unused->{});
+                Pages.Budget budget=Pages.Budget.of(viewer.state);
+                int measured=budget.count();long opened=System.nanoTime();
+                HistorySource.Remote reader=new HistorySource.Remote(viewer);
+                Host.Snapshot preview=reader.page(id,measured,-1,null);long openMs=millis(opened);
+                Follow.Part answer=preview.parts.get(preview.parts.size()-1);
+                check(answer.units==expectedBody.length()&&expectedBody.endsWith(answer.body)&&answer.body.length()<=Segments.SIZE+1);
+                check(preview.parts.stream().filter(b->b.user).count()>=2&&answer.thought.isEmpty());
+                check(!budget.spare()&&openMs<6000&&!active.lost);
+                check(budget.latency()>0&&budget.rate()>0&&!Pages.Budget.label(budget.rate()).startsWith("0.00 "));
+                System.out.println("PAGE slow latency "+budget.latency()+"ms effective "+Pages.Budget.label(budget.rate()));
+                System.out.println("PASS slow first screen ms "+openMs+" messages "+measured+" last segment "+answer.body.length()+" total "+answer.units);
                 desktop("END-HISTORY");began=System.nanoTime();
+                for(int n:new int[]{0,4,20})check(viewer.segment(id,answer.seq,n,answer.units).equals(expectedBody.substring(n*Segments.SIZE,(n+1)*Segments.SIZE)));
+                for(int round=0;round<4&&!budget.spare();round++)reader.page(id,6,-1,null);
+                int fast=budget.count();long started=System.nanoTime();
+                reader.page(id,fast,-1,null);
+                System.out.println("PAGE normal first screen ms "+millis(started)+" messages "+fast+" speculative read eligible="+budget.spare());
+                check(fast>measured);
+                System.out.println("PAGE fast latency "+budget.latency()+"ms effective "+Pages.Budget.label(budget.rate()));
+                began=System.nanoTime();
                 Host.Snapshot delta=same.changed(id,12,older);
                 check(delta.parts.get(delta.parts.size()-1).body.equals(expectedBody));
                 System.out.println("PASS immutable cursor reuse ms "+millis(began));
@@ -383,6 +470,7 @@ public final class LinkCheck {
                 check(id.equals(h.state.sid)&&grant.equals(h.state.deviceId)&&reboot.rows(0).size()==1);
             }
             System.out.println("PASS repeated discovery + 4 sealed store reopen, LAN / RFCOMM reuse original device without password");
+            desktop("REMEMBER-DEVICE");
             Host other=new Host(Host.authenticate(bt,secret.toCharArray(),info.host,info.pin),x->{});
             String instance=UUID.randomUUID().toString();
             other.installation=host->Host.obj("action","installation","instance",instance,"label","Synthetic Phone");

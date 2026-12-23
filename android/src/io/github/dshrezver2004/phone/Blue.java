@@ -28,6 +28,13 @@ final class Blue implements BlueProvider {
             if(baseUrl.endsWith("/v1/messages"))return baseUrl;
             return baseUrl+(baseUrl.endsWith("/v1")?"/messages":"/v1/messages");
         }
+        boolean vision(String model){
+            // Only advertise model families whose corresponding image contract is known.
+            if(official())return "deepseek-flash".equals(model)||"deepseek-v4-flash-vision-exp".equals(model);
+            String id=model.toLowerCase(Locale.ROOT);
+            return messages()?id.matches("claude-(3-|sonnet-|opus-|haiku-).*"):
+                id.matches("gpt-(4o|4[.]1|5)(-.*)?")||id.matches("claude-(3-|sonnet-|opus-|haiku-).*");
+        }
         boolean mayReuse(Provider old){
             return endpoint().equals(old.endpoint())||official()&&old.official();
         }
@@ -96,7 +103,10 @@ final class Blue implements BlueProvider {
     }
     static final class Turn {
         String question,reply="",summary="",status="上次回答未完成，未重发";
-        boolean done;
+        boolean done,hasSummary;int summaryLength;
+        transient List<Parts.FilePart> files=Collections.emptyList();
+        transient String original;
+        String draftText;
         Turn(String input){question=input;}
     }
     interface Progress {void changed(Turn t);}
@@ -121,12 +131,14 @@ final class Blue implements BlueProvider {
     }
     private static byte[] payload(Config cfg,List<Turn> prior,Turn turn)throws Failure{
         cfg.provider.validate(cfg.model);
-        if(turn.question.trim().isEmpty()||turn.question.length()>32000)
+        String input=turn.original==null?turn.question:turn.original;
+        int attached=Parts.localBudget(cfg.provider,cfg.model,turn.files);
+        if((input.trim().isEmpty()&&turn.files.isEmpty())||input.length()>32000)
             throw new IllegalArgumentException();
         JsonArray messages=new JsonArray();
         // Reserve the requested output. UTF-8 bytes conservatively budget input
         // without shipping a tokenizer for each third-party endpoint.
-        int available=cfg.provider.contextWindow-cfg.provider.maxTokens-24-turn.question.getBytes(StandardCharsets.UTF_8).length;
+        int available=cfg.provider.contextWindow-cfg.provider.maxTokens-24-attached-input.getBytes(StandardCharsets.UTF_8).length;
         if(available<0)throw new Failure("输入超出当前上下文预算，请缩短输入或调整模型设置。");
         int chars=0,first=prior.size();
         for(int i=prior.size()-1;i>=0;i--){
@@ -142,7 +154,8 @@ final class Blue implements BlueProvider {
             messages.add(obj("role","user","content",t.question));
             messages.add(obj("role","assistant","content",t.reply));
         }
-        messages.add(obj("role","user","content",turn.question));
+        if(turn.files.isEmpty())messages.add(obj("role","user","content",input));
+        else messages.add(obj("role","user","content",Parts.content(cfg.provider.messages(),input,turn.files)));
         JsonObject request=obj("model",cfg.model,"messages",messages,"stream",true,"max_tokens",cfg.provider.maxTokens);
         // Opt in only for models documented to support this parameter.
         // Other providers may still emit public reasoning events.

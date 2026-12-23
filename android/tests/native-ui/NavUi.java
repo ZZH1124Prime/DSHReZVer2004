@@ -89,14 +89,33 @@ public class NavUi{
   call("frame","loading");c.visible();idle();call("openBlue",(Object)null);uiQueue("BLUE_IO");
   tap("菜单");uiQueue("BLUE_IO");assertNotNull(find(root(),"本地记录"));tap("历史");uiQueue("BLUE_IO");
   ListView rows=(ListView)get("remoteHistory");assertEquals(3,rows.getCount());
-  rows.performItemClick(rows.getChildAt(2),2,2);uiQueue("BLUE_IO");
+  EditText query=(EditText)find(root(),"搜索会话");assertNotNull(query);
+  query.setText("过期");query.setText("原会话已保留");
+  Shadows.shadowOf(Looper.getMainLooper()).idleFor(260,TimeUnit.MILLISECONDS);uiQueue("SEARCH");
+  assertEquals(1,rows.getCount());assertEquals(first,Host.text((JsonObject)rows.getItemAtPosition(0),"sessionId"));
+  shot("history-search");
+  rows.performItemClick(rows.getChildAt(0),0,0);uiQueue("BLUE_IO");
   assertEquals(first,get("blueRoom"));assertEquals(2L,((Host.Snapshot)get("page")).first);
-  tap("更早");uiQueue("BLUE_IO");assertEquals(0L,((Host.Snapshot)get("page")).first);
-  tap("较新");uiQueue("BLUE_IO");assertEquals(2L,((Host.Snapshot)get("page")).first);
+  assertNull(find(root(),"更早"));assertNull(find(root(),"较新"));
+  ScrollView scroll=(ScrollView)get("history");
+  View marker=((LinearLayout)get("chat")).getChildAt(0);int offset=marker.getTop();
+  scroll.dispatchTouchEvent(MotionEvent.obtain(0,1,MotionEvent.ACTION_DOWN,80,300,0));
+  scroll.scrollTo(0,0);scroll.dispatchTouchEvent(MotionEvent.obtain(0,2,MotionEvent.ACTION_MOVE,80,340,0));
+  uiQueue("BLUE_IO");assertEquals(offset,marker.getTop()-scroll.getScrollY());
+  assertEquals(0L,((Pages)get("pages")).first((Host.Snapshot)get("page")));
+  assertEquals(2L,((Host.Snapshot)get("page")).first);
+  assertNotNull(find(root(),"本地记录"));assertNotNull(get("rail"));
   ((EditText)get("draft")).setText("草稿");p.onStop();p.onStart();uiQueue("BLUE_IO");
   assertTrue(((Button)get("send")).isEnabled());assertEquals("草稿",((EditText)get("draft")).getText().toString());
   assertNotNull(find(root(),"展开思考过程"));assertNull(find(root(),"公开摘要"));
-  shot("compact");System.out.println("PASS compact native "+root().getWidth()+"x"+root().getHeight()+" local recent + full list, older/newer, collapsed summary and foreground draft");
+  shot("compact");
+  tap("展开思考过程");uiQueue("BLUE_IO");assertNotNull(find(root(),"公开摘要"));
+  tap("收起思考过程");assertNull(find(root(),"公开摘要"));
+  tap("菜单");uiQueue("BLUE_IO");tap("本地记录");uiQueue("BLUE_IO");
+  assertEquals(2L,((Pages)get("pages")).first((Host.Snapshot)get("page")));
+  assertFalse(((ScrollView)get("history")).canScrollVertically(1));
+  System.out.println("PASS local literal search, disclosure on demand, same-session reopen starts at recent tail");
+  System.out.println("PASS compact native "+root().getWidth()+"x"+root().getHeight()+" local recent + full list, older/newer, collapsed summary and foreground draft");
  }
  @Test public void dateRules()throws Exception{
   TimeZone old=TimeZone.getDefault();
@@ -226,16 +245,22 @@ public class NavUi{
   ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
   p=c.get();panels=(Panels)get("panels");
   set("vault",new DeviceSpace(new Memory(),h->{}));
-  BlueStore local=new BlueStore(n->new Memory());set("local",local);
+  Map<String,Memory> saved=new HashMap<>();
+  BlueStore local=new BlueStore(n->saved.computeIfAbsent(n,k->new Memory()));set("local",local);
+  Blue.Config original=local.open();original.key="fake-local";Blue.Turn t=new Blue.Turn("历史只可点开");t.done=true;t.reply="已保存";
+  local.reserve(original,t);
   set("state",new Host.State());set("active",true);call("login");c.visible();idle();
   skullTap();idle();assertFalse((Boolean)get("blue"));
   Shadows.shadowOf(Looper.getMainLooper()).idleFor(110,TimeUnit.MILLISECONDS);skullTap();
   uiQueue("BLUE_IO");assertTrue((Boolean)get("blue"));
+  assertNull(find(root(),"历史只可点开"));assertTrue(((Host.Snapshot)get("page")).parts.isEmpty());
   assertNotNull(find(root(),"独立聊天"));tap("独立聊天");uiQueue("BLUE_IO");
   assertNotNull(find(root(),"添加提供商"));tap("关闭");
   skullTap();idle();assertTrue((Boolean)get("blue"));
   assertTrue(((View)get("eye")).performLongClick());uiQueue("SERIAL");assertFalse((Boolean)get("blue"));
   assertNotNull(find(root(),"远程对话"));assertNull(find(root(),"远程接管"));
+  assertTrue(((Host.Snapshot)get("page")).id.isEmpty());assertTrue(((Host.Snapshot)get("page")).parts.isEmpty());
+  assertNotNull(get("draft"));assertEquals(1,local.open().rooms.size());
   c.destroy();System.out.println("PASS actual skull toggle in both directions, local title picker and Back");
  }
  @Test public void launcher()throws Exception{
@@ -266,7 +291,7 @@ public class NavUi{
   assertNotNull(find(root(),"TLS 验证失败，请检查证书和私有入口。"));shot("identity");
   call("resetRetry");s.request="pending";s.pendingSid=s.sid;s.pendingHost=s.hostId;s.pendingDevice=s.deviceId;
   call("fault",new Nearby.Unavailable(new java.io.EOFException()));idle();
-  assertNotNull(find(root(),"上次提交未确认。正在核对历史，不会重发。"));shot("awaiting");
+  assertNotNull(find(root(),"上次提交未确认，正在核对。"));shot("awaiting");
   assertSame(list,find(root(),"出行测试"));
   Handler main=(Handler)get("main");Runnable tick=(Runnable)get("tick");
   assertTrue(main.hasCallbacks(tick));
@@ -602,5 +627,240 @@ public class NavUi{
   call("after",2400L);assertFalse(handler.hasCallbacks(tick));uiQueue("SERIAL");
   System.out.println("PASS activity onStop cancels tick and suppresses background probes");
   c.destroy();
+ }
+ void drainPicker()throws Exception{
+  Field f=Picker.class.getDeclaredField("IO");f.setAccessible(true);
+  ((ExecutorService)f.get(null)).submit(()->{}).get(4,TimeUnit.SECONDS);
+  idle();
+ }
+ @Test @Config(sdk=35,qualifiers="w358dp-h780dp-port-420dpi") public void composeTools()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");Map<String,Memory> files=new HashMap<>();
+  BlueStore storage=new BlueStore(n->files.computeIfAbsent(n,k->new Memory()));
+  Blue.Config cfg=storage.open();cfg.key="synthetic-only";
+  cfg.book.put("deepseek","",new ModelBook.Model(Blue.MODELS[1],"Pro",1000000,384000));
+  cfg.book.choose("deepseek",Blue.MODELS[0]);cfg.editDone();cfg.key="synthetic-only";
+  storage.save(cfg);
+  set("blue",true);set("active",true);set("local",storage);set("state",new Host.State());
+  call("frame","loading");c.visible();idle();call("openBlue",(Object)null);uiQueue("BLUE_IO");
+  EditText draft=(EditText)get("draft");draft.setText("请对比文件\n第二行");idle();
+  tap("添加附件");shot("add-file");tap("相册");
+  org.robolectric.shadows.ShadowActivity.IntentForResult r=Shadows.shadowOf(p).getNextStartedActivityForResult();
+  assertEquals("android.provider.action.PICK_IMAGES",r.intent.getAction());
+  p.onStop();p.onActivityResult(r.requestCode,Activity.RESULT_CANCELED,null);p.onStart();idle();
+  assertSame(draft,get("draft"));assertEquals("请对比文件\n第二行",draft.getText().toString());
+  tap("添加附件");tap("相册");r=Shadows.shadowOf(p).getNextStartedActivityForResult();
+  android.net.Uri pic=android.net.Uri.parse("content://photo/pick/15");
+  byte[] bytes=java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+  android.database.MatrixCursor row=new android.database.MatrixCursor(new String[]{"_display_name","_size"});
+  row.addRow(new Object[]{"相册图.png",bytes.length});
+  org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("photo",new ContentResolverDoc(row));
+  Shadows.shadowOf(p.getContentResolver()).registerInputStream(pic,new ByteArrayInputStream(bytes));
+  p.onStop();p.onActivityResult(r.requestCode,Activity.RESULT_OK,new Intent().setData(pic));p.onStart();drainPicker();
+  tap("移除 相册图.png");
+  tap("添加附件");tap("文件");r=Shadows.shadowOf(p).getNextStartedActivityForResult();
+  assertEquals(Intent.ACTION_OPEN_DOCUMENT,r.intent.getAction());
+  android.net.Uri doc=android.net.Uri.parse("content://fixture/document/41");
+  android.database.MatrixCursor meta=new android.database.MatrixCursor(new String[]{"_display_name","_size"});
+  meta.addRow(new Object[]{"问题笔记.txt",6});
+  ContentResolverDoc stub=new ContentResolverDoc(meta);
+  org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("fixture",stub);
+  Shadows.shadowOf(p.getContentResolver()).registerInputStream(doc,new ByteArrayInputStream("你好".getBytes("UTF-8")));
+  p.onStop();p.onActivityResult(r.requestCode,Activity.RESULT_OK,new Intent().setData(doc));p.onStart();
+  drainPicker();assertNotNull(find(root(),"问题笔记.txt"));
+  tap("添加附件");tap("拍照");r=Shadows.shadowOf(p).getNextStartedActivityForResult();
+  assertEquals(android.provider.MediaStore.ACTION_IMAGE_CAPTURE,r.intent.getAction());
+  android.net.Uri capture=r.intent.getParcelableExtra(android.provider.MediaStore.EXTRA_OUTPUT);
+  assertTrue((r.intent.getFlags()&Intent.FLAG_GRANT_WRITE_URI_PERMISSION)!=0);
+  assertNotNull(capture);
+  File scratch=Capture.file(p,capture);
+  Bitmap b=Bitmap.createBitmap(80,50,Bitmap.Config.ARGB_8888);b.eraseColor(0xff807555);
+  try(FileOutputStream file=new FileOutputStream(scratch)){assertTrue(b.compress(Bitmap.CompressFormat.JPEG,87,file));}
+  b.recycle();p.onStop();p.onActivityResult(r.requestCode,Activity.RESULT_OK,null);p.onStart();drainPicker();
+  assertFalse(scratch.exists());assertNotNull(find(root(),"移除 照片.jpg"));shot("attachments");
+  assertTrue(((TextView)get("modelChip")).performClick());uiQueue("BLUE_IO");shot("quick-model");
+  assertNull(find(root(),"添加提供商"));tap("选择模型 "+Blue.MODELS[1]);uiQueue("BLUE_IO");
+  assertEquals(Blue.MODELS[1],storage.open().model);assertNull(panels.top());
+  tap("发送");assertNotNull(find(root(),"当前模型未声明图片输入，请切换模型。"));
+  assertEquals(0,storage.open().rooms.getOrDefault(cfg.current,0).intValue());assertNotNull(find(root(),"移除 照片.jpg"));
+  assertEquals("请对比文件\n第二行",draft.getText().toString());
+  tap("移除 照片.jpg");tap("移除 问题笔记.txt");assertNull(find(root(),"问题笔记.txt"));
+  assertTrue(((TextView)get("modelChip")).performClick());uiQueue("BLUE_IO");
+  tap("选择模型 "+Blue.MODELS[0]);uiQueue("BLUE_IO");assertEquals(Blue.MODELS[0],storage.open().model);
+  c.destroy();
+  System.out.println("PASS native picker cancellation, SAF Unicode, camera URI and cleanup, thumbnails, model chip changes, incompatible image kept without a submission");
+ }
+ static final class ContentResolverDoc extends android.content.ContentProvider {
+  final android.database.Cursor meta;
+  ContentResolverDoc(android.database.Cursor m){meta=m;}
+  public boolean onCreate(){return true;}
+  public android.database.Cursor query(android.net.Uri u,String[] p,String s,String[] a,String o){return meta;}
+  public String getType(android.net.Uri u){return "text/plain";}
+  public android.net.Uri insert(android.net.Uri u,android.content.ContentValues v){throw new AssertionError();}
+  public int delete(android.net.Uri u,String s,String[] a){throw new AssertionError();}
+  public int update(android.net.Uri u,android.content.ContentValues v,String s,String[] a){throw new AssertionError();}
+ }
+ @Test public void turnNavigation()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");Map<String,Memory> files=new HashMap<>();
+  BlueStore storage=new BlueStore(n->files.computeIfAbsent(n,k->new Memory()));
+  Blue.Config cfg=storage.open();cfg.key="synthetic-only";
+  for(int i=0;i<145;i++){
+   Blue.Turn t=new Blue.Turn("第 "+(i+1)+" 个问题");
+   t.reply="文字段落\n\n- 这是一条本机合成测试的消息。\n- 对话原文不改变。";t.done=true;storage.reserve(cfg,t);
+  }
+  set("blue",true);set("local",storage);set("active",true);set("state",new Host.State());
+  call("frame","loading");c.visible();idle();call("openBlue",(Object)null);uiQueue("BLUE_IO");
+  TurnRail rail=(TurnRail)get("rail");assertNotNull(rail);assertEquals(View.VISIBLE,rail.getVisibility());
+  EditText draft=(EditText)get("draft");draft.setText("不丢草稿");
+  for(int k:new int[]{5,15,24,98,122,143}){
+   call("jump",k);uiQueue("BLUE_IO");idle();
+   assertNotNull("missing turn "+k,find(root(),"第 "+(k+1)+" 个问题"));
+   assertTrue(((LinearLayout)get("chat")).getChildCount()<=72);
+   assertEquals("不丢草稿",draft.getText().toString());
+  }
+  int h=rail.getHeight();
+  rail.dispatchTouchEvent(MotionEvent.obtain(0,1,MotionEvent.ACTION_DOWN,3,h/2,0));
+  rail.dispatchTouchEvent(MotionEvent.obtain(0,2,MotionEvent.ACTION_MOVE,3,10,0));
+  rail.dispatchTouchEvent(MotionEvent.obtain(0,3,MotionEvent.ACTION_UP,3,10,0));uiQueue("BLUE_IO");idle();
+  assertNotNull(find(root(),"第 1 个问题"));
+  for(int step=0;step<16;step++){
+    call("turnPage",false);uiQueue("BLUE_IO");idle();
+    assertTrue(((LinearLayout)get("chat")).getChildCount()<=72);
+  }
+  assertNotNull(find(root(),"第 145 个问题"));
+  System.out.println("PASS 145 synthetic in-memory turns, 6 random seeks, drag to first, return to tail, <=72 mounted rows, draft kept");
+  c.destroy();
+ }
+ @Test public void ongoingCompletion()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();set("active",true);panels=(Panels)get("panels");
+  Map<String,Memory> disk=new HashMap<>();BlueStore storage=new BlueStore(n->disk.computeIfAbsent(n,k->new Memory()));
+  set("local",storage);Blue.Config cfg=storage.open();cfg.key="dummy";String sid=cfg.current;
+  Blue.Turn t=new Blue.Turn("用通知定位");t.reply="仅在会话中显示";t.done=true;storage.reserve(cfg,t);cfg.newRoom();storage.save(cfg);
+  set("state",new Host.State());call("login");c.visible();idle();
+  NotificationManager nm=p.getSystemService(NotificationManager.class);
+  org.robolectric.shadows.ShadowNotificationManager manager=Shadows.shadowOf(nm);
+  Shadows.shadowOf(p.getApplication()).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);manager.setNotificationsEnabled(true);
+  Notices notices=(Notices)get("notices");
+  Continuity.local(p,true);
+  org.robolectric.android.controller.ServiceController<Continuity> lifecycle=Robolectric.buildService(Continuity.class).create().startCommand(0,1);
+  assertNotNull(nm.getNotificationChannel("ongoing"));
+  assertNotNull(nm.getNotificationChannel("answers"));
+  String route="local#"+sid;
+  notices.complete(route,0,true);notices.complete(route,0,false);
+  assertEquals(0,Arrays.stream(nm.getActiveNotifications()).filter(x->x.getId()==19).count());
+  notices.complete(route,1,false);
+  android.service.notification.StatusBarNotification done=Arrays.stream(nm.getActiveNotifications()).filter(x->x.getId()==19).findFirst().get();
+  assertEquals(Notification.VISIBILITY_PRIVATE,done.getNotification().visibility);
+  assertFalse(done.getNotification().extras.toString().contains(t.reply));
+  Intent click=Shadows.shadowOf(done.getNotification().contentIntent).getSavedIntent();
+  assertFalse(click.toString().contains(sid));nm.cancel(done.getTag(),19);
+  new Notices(p).complete(route,1,false);
+  assertEquals(0,Arrays.stream(nm.getActiveNotifications()).filter(x->x.getId()==19).count());
+  p.onNewIntent(click);uiQueue("BLUE_IO");assertEquals(sid,get("blueRoom"));assertNotNull(find(root(),"用通知定位"));
+  assertTrue(Notices.consume(p,click).isEmpty());
+  Continuity.local(p,false);lifecycle.destroy();c.destroy();
+  System.out.println("PASS Android ongoing and completed channels, foreground suppressed, dedup after dismissal, opaque jump to local history");
+ }
+ @Test public void visibleMeter()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");set("active",true);set("foreground",true);set("identified",true);
+  Host.State h=new Host.State();h.deviceId="synthetic";h.cookie="fake";h.hostId="test";h.endpoint="bt://00:00:00:00:00:00";
+  set("state",h);call("frame","list");c.visible();idle();
+  DeviceSpace.Book b=new DeviceSpace.Book();b.active=b.add();DeviceSpace.Slot slot=b.entries.get(b.active);slot.state=h;
+  Pages.Budget sample=Pages.Budget.of(h);
+  sample.begin();sample.end(System.nanoTime()-50000000,120);
+  sample.begin();sample.end(System.nanoTime()-1000000000,1100);
+  call("showDevices",Arrays.asList(new DeviceSpace.Row(b.active,slot,b,0)));idle();
+  View meter=(View)get("meter");Runnable work=(Runnable)meter;
+  TextView rate=(TextView)((LinearLayout)meter).getChildAt(1);
+  assertTrue(rate.getText().toString().contains("0.001"));assertTrue(meter.getHandler().hasCallbacks(work));
+  shot("quality");
+  p.onPause();idle();assertFalse(meter.getHandler().hasCallbacks(work));
+  p.onResume();idle();assertTrue(meter.getHandler().hasCallbacks(work));
+  tap("关闭");idle();assertFalse(new Handler(Looper.getMainLooper()).hasCallbacks(work));assertNull(get("meter"));
+  c.destroy();
+  System.out.println("PASS device meter shows low MB/s, pauses outside foreground, removes callback on close");
+ }
+
+ @Test public void backgroundLocal()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");Map<String,Memory> disk=new java.util.concurrent.ConcurrentHashMap<>();
+  BlueStore storage=new BlueStore(n->disk.computeIfAbsent(n,k->new Memory()));
+  Blue.Config cfg=storage.open();cfg.key="dummy";storage.save(cfg);
+  set("blue",true);set("active",true);set("local",storage);set("state",new Host.State());
+  call("frame","loading");c.visible();idle();call("openBlue",(Object)null);uiQueue("BLUE_IO");
+  NotificationManager nm=p.getSystemService(NotificationManager.class);
+  Shadows.shadowOf(p.getApplication()).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
+  Shadows.shadowOf(nm).setNotificationsEnabled(true);
+  java.util.concurrent.Semaphore permit=new java.util.concurrent.Semaphore(0),received=new java.util.concurrent.Semaphore(0);
+  int[] starts={0};
+  set("providerFactory",(java.util.function.Supplier<BlueProvider>)()->new BlueProvider(){
+   public void chat(Blue.Config b,List<Blue.Turn> history,Blue.Turn t,Blue.Progress sink){
+    starts[0]++;
+    for(int i=1;i<=3;i++){
+      try{if(!permit.tryAcquire(6,TimeUnit.SECONDS))throw new AssertionError();}catch(Exception e){throw new AssertionError(e);}
+      t.reply="片段"+i;t.done=i==3;t.status=t.done?"":"进行中";sink.changed(t);received.release();
+    }
+   }
+   public void stop(){throw new AssertionError();}
+  });
+  ((EditText)get("draft")).setText("后台生成");call("askBlue");uiQueue("BLUE_IO");
+  call("onPause");call("onStop");permit.release();assertTrue(received.tryAcquire(3,TimeUnit.SECONDS));idle();
+  call("onStart");call("onResume");uiQueue("BLUE_IO");
+  assertEquals("片段1",((Follow.Part)get("partial")).body);
+  assertEquals(1,((Host.Snapshot)get("page")).parts.size());assertNotNull(find(root(),"停止"));
+  permit.release();assertTrue(received.tryAcquire(3,TimeUnit.SECONDS));idle();
+  assertEquals("片段2",((Follow.Part)get("partial")).body);
+  call("onPause");call("onStop");permit.release();uiQueue("LOCAL_CALL");
+  assertEquals(1,Arrays.stream(nm.getActiveNotifications()).filter(x->x.getId()==19).count());
+  call("onStart");call("onResume");uiQueue("BLUE_IO");
+  Host.Snapshot latest=(Host.Snapshot)get("page");
+  assertEquals(2,latest.parts.size());assertEquals("片段3",latest.parts.get(1).body);
+  assertEquals(1,starts[0]);assertNull(get("exchange"));assertTrue(((EditText)get("draft")).isEnabled());
+  c.destroy();System.out.println("PASS paid local stream through two stop/start cycles, latest tail attached, exactly one call and one completion");
+ }
+ @Test public void idleRetryBudget()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();DeviceSpace store=new DeviceSpace(new Memory(),h->{});
+  Host.State s=new Host.State();s.endpoint="bt://88:AA:BB:CC:DD:EE";s.cookie="fixture";s.hostName="Test PC";
+  s.pin=String.join("",Collections.nCopies(64,"a"));s.hostId=UUID.randomUUID().toString();s.deviceId=UUID.randomUUID().toString();
+  store.enroll(s,false,store.open().state.route(""));
+  store.activate(store.rows(0).get(0).key,false,false);
+  Nearby.Connector original=Nearby.bluetooth;
+  Continuity.connected(p,true);
+  org.robolectric.android.controller.ServiceController<Continuity> life=Robolectric.buildService(Continuity.class).create().startCommand(0,1);
+  try{
+   int[] attempts={0};Nearby.bluetooth=a->{attempts[0]++;throw new java.net.ConnectException();};
+   assertTrue(Continuity.transfer(p,store,(ExecutorService)get("SERIAL"),s,null,null,0));
+   Nearby.idleLoss.accept(s.endpoint,"another-pin");idle();
+   Shadows.shadowOf(Looper.getMainLooper()).idleFor(2000,TimeUnit.MILLISECONDS);uiQueue("SERIAL");assertEquals(0,attempts[0]);
+   Nearby.idleLoss.accept(s.endpoint,s.pin);idle();
+   for(int n=0;n<5;n++){Shadows.shadowOf(Looper.getMainLooper()).idleFor(5,TimeUnit.SECONDS);uiQueue("SERIAL");}
+   assertEquals(3,attempts[0]);assertFalse(Continuity.owns());assertTrue(Continuity.exhausted(s));assertTrue(store.open().state.paired());
+  }finally{Nearby.bluetooth=original;Continuity.connected(p,false);life.destroy();c.destroy();}
+  System.out.println("PASS background idle radio lost, unrelated carrier ignored, exactly three retries, pairing retained");
+ }
+
+ @Test public void postingWhileStopped()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();set("active",true);panels=(Panels)get("panels");
+  DeviceSpace vault=new DeviceSpace(new Memory(),h->{});set("vault",vault);
+  Host.State state=vault.open().state;set("state",state);call("frame","loading");c.visible();idle();
+  set("posting",true);
+  Class<?> work=Class.forName(Phone.class.getName()+"$Work"),result=Class.forName(Phone.class.getName()+"$Result");
+  int[] counts=new int[2];
+  java.util.concurrent.Semaphore pending=new java.util.concurrent.Semaphore(0);
+  Object upload=Proxy.newProxyInstance(work.getClassLoader(),new Class[]{work},(target,m,args)->{
+   counts[0]++;assertTrue(pending.tryAcquire(3,TimeUnit.SECONDS));return "ack";
+  });
+  Object receipt=Proxy.newProxyInstance(result.getClassLoader(),new Class[]{result},(target,m,args)->{
+   assertEquals("ack",args[0]);counts[1]++;set("posting",false);return null;
+  });
+  call("run",upload,receipt);p.onStop();pending.release();uiQueue("SERIAL");
+  assertEquals(1,counts[0]);assertEquals(0,counts[1]);assertNotNull(get("pausedResult"));
+  p.onStart();idle();assertArrayEquals(new int[]{1,1},counts);assertFalse((Boolean)get("posting"));assertFalse((Boolean)get("job"));
+  c.destroy();System.out.println("PASS paused explicit transfer, receipt deferred until activity resumed without replay");
  }
 }

@@ -23,6 +23,13 @@ import java.io.IOException;
 /** Native, single-owner companion. Backgrounding pauses reads. Only a tap can enqueue a new prompt. */
 public final class Phone extends Activity {
     private Stone stone;
+    private Picker picker;
+    private LinearLayout fileRow;
+    private HorizontalScrollView fileStrip;
+    private TextView modelChip;
+    private String drawnRoute="";
+    private boolean posting;
+    private volatile int transfer;
     private Notices notices;
     private boolean systemPage;
     private Radio radio;
@@ -275,7 +282,7 @@ public final class Phone extends Activity {
                 }
             }else if(state!=null&&state.paired()){
                 add(body,text((disconnected?"连接中断 · ":"")+(state.hostName.isEmpty()?state.endpoint:state.hostName),14,disconnected?RED:MOSS,false),FULL,AUTO,0,10);
-                if(!state.sid.isEmpty()&&"room".equals(view)){
+                if(!blankRemote&&!state.sid.isEmpty()&&"room".equals(view)){
                     menuRow(body,"模型与提供商",()->remoteSettings(false));
                     menuRow(body,"重命名当前会话",()->remoteSettings(true));
                 }
@@ -290,7 +297,7 @@ public final class Phone extends Activity {
             if(ordinary())connectionHelp(body);
         }else{
             if(blue||state!=null&&state.paired()){
-                String selected=blue?blueRoom:state.sid;
+                String selected=blue?blueRoom:blankRemote?"":state.sid;
                 if(!"list".equals(view))menuRow(body,"历史",this::backToList);
                 if(blue||state.create)menuRow(body,"新会话",this::createRoom);
                 LinearLayout recent=stack(true);add(body,recent,FULL,AUTO,0,6);
@@ -313,7 +320,7 @@ public final class Phone extends Activity {
                             for(JsonObject item:items){
                                 String id=Host.text(item,"sessionId");
                                 menuRow(recent,Host.title(item),()->{
-                                    if(id.equals(selected)&&!"list".equals(view))panels.close(d);else select(id);
+                                    select(id);
                                 });
                                 if(id.equals(selected))recent.getChildAt(recent.getChildCount()-1).setBackground(surface(0xffebe6dd,13));
                             }
@@ -335,6 +342,7 @@ public final class Phone extends Activity {
         panels.open(d);window.setLayout(Math.min(dp(328),Math.max(dp(232),root.getWidth()-dp(54))),FULL);
     }
     @Override protected void onActivityResult(int request,int result,android.content.Intent data){
+        if(picker!=null&&picker.result(request,result,data))return;
         if(request==TRUST_FILE){
             java.util.function.Consumer<ConnectionInfo> target=importing;importing=null;
             if(target!=null&&result==RESULT_OK&&data!=null){
@@ -363,16 +371,54 @@ public final class Phone extends Activity {
     private volatile int generation;
     private int failures, limit=12;
     private static final ExecutorService DIRECTORY=Executors.newSingleThreadExecutor();
-    private boolean active,job,identified;
+    private volatile boolean active;
+    private boolean job,identified,foreground;
+    private Meter meter;
+    private boolean viewing(String route){
+        return active&&foreground&&panels.top()==null&&page!=null&&route.equals(page.route);
+    }
+    private void handoff(){
+        if(blue||state==null||!state.paired()||stoppedRetries||"paused".equals(view))return;
+        if(page!=null&&(page.running||channel!=null&&channel.running()))Follow.retain(page.route,page.cursor);
+        if(Continuity.transfer(this,vault,SERIAL,state,page,channel,linkRetries)){
+            channel=null;channelGeneration++;
+        }
+    }
+    private volatile int searchEpoch;
+    private String searching="";
+    private boolean loadingHits;
+    private Runnable pendingSearch;
+    private static final ExecutorService SEARCH=Executors.newSingleThreadExecutor();
     private LinearLayout root,bar;
     private TextView status,modeTitle;
     private ScrollView history;
-    private Button send,older,newer;
-    private final Deque<Long> windows=new ArrayDeque<>();
-    private long historyWindow=-1;
+    private Button send;
+    private final Pages pages=new Pages();
+    private TurnRail rail;
+    private ProgressBar spinner;
+    private boolean paging,holding,touched,syncPending;
+    private int pageEpoch,recoverPages;
+    private static final ExecutorService PREFETCH=Executors.newSingleThreadExecutor(r->{
+        Thread t=new Thread(r,"history-idle");t.setPriority(Thread.MIN_PRIORITY);return t;
+    });
+    private static final ExecutorService BACKFILL=Executors.newSingleThreadExecutor();
     private final static ExecutorService BLUE_IO=Executors.newSingleThreadExecutor();
     private Eye eye;
-    private boolean blue,changing;
+    private boolean blue,changing,blankRemote;
+    private String blankRoute="";
+    private static final ExecutorService LOCAL_CALL=Executors.newSingleThreadExecutor();
+    private static final java.util.concurrent.atomic.AtomicInteger independentCalls=new java.util.concurrent.atomic.AtomicInteger();
+    // The process owns a paid request until it finishes. Recreated views attach
+    // by the immutable local room id, without starting another provider call.
+    private static final Map<String,BlueProvider> inFlight=new HashMap<>();
+    private static final Map<String,Follow.Part> latestLocal=new HashMap<>();
+    private static java.lang.ref.WeakReference<Phone> viewer=new java.lang.ref.WeakReference<>(null);
+    private java.util.function.Supplier<BlueProvider> providerFactory=Blue::new;
+    private static Phone watching(String id,BlueProvider call){
+        Phone screen=viewer.get();
+        return screen!=null&&screen.active&&screen.blue&&screen.exchange==call&&
+            id.equals(screen.blueRoom)&&"blue".equals(screen.view)?screen:null;
+    }
     private BlueStore local;
     private BlueProvider exchange;
     private boolean stopping;
@@ -383,7 +429,7 @@ public final class Phone extends Activity {
     private boolean blueConfigured;
     private View blueComposer,blueSetup;
     private EditText loginAddress;
-    private long blueEnd=-1;
+
     private EditText draft;
     private DeviceSpace vault;
     private boolean disconnected;
@@ -403,7 +449,7 @@ public final class Phone extends Activity {
     private void recoverLink(long delay){
         main.removeCallbacks(tick);
         if(linkRetries>=Host.RECONNECT_LIMIT){
-            stoppedRetries=true;
+            stoppedRetries=true;Continuity.connected(this,false);
             notice(state.uncertain()?"提交待核对 · 点此重连":"连接已中断 · 点此重试",true);
             status.setOnClickListener(v->reconnectManually());
             status.setMinimumHeight(dp(42));
@@ -479,14 +525,21 @@ public final class Phone extends Activity {
         add(box,field,FULL,AUTO,0,0);return box;
     }
     private void frame(String screen){
-        if(history!=null)history.removeCallbacks(toBottom);
-        disconnectStream();cards.clear();partial=null;pendingText="";transcript.clear();chat=null;empty=null;history=null;retryAt=0;
+        warmEpoch++;if(history!=null)history.removeCallbacks(toBottom);
+        if(!blue&&page!=null&&!page.id.isEmpty()&&(page.running||channel!=null&&channel.running()))
+            Follow.retain(page.route,page.cursor);
+        disconnectStream();cards.clear();partial=null;liveNote=pendingText="";transcript.clear();chat=null;empty=null;history=null;retryAt=0;
 
         if(draft!=null){
             if("blue".equals(view)){localDraft=draft.getText().toString();localDraftId=page==null?"":page.id;}else savedText=draft.getText().toString();
             draft=null;
         }
+        pages.clear();pageEpoch++;paging=holding=touched=syncPending=false;recoverPages=0;
+        rail=null;spinner=null;
+        fileStrip=null;fileRow=null;modelChip=null;drawnRoute="";posting=false;
         blueComposer=blueSetup=null;loginAddress=null;
+        searchEpoch++;searching="";loadingHits=false;
+        if(pendingSearch!=null)main.removeCallbacks(pendingSearch);
         remoteHistory=null;root.removeAllViews();view=screen;page=null;send=null;
         bar=stack(false);
         eye=new Eye(this,this::toggleBackend,this::leave);
@@ -509,7 +562,7 @@ public final class Phone extends Activity {
     private void notice(String msg,boolean error){
         if(status.isClickable()){status.setOnClickListener(null);status.setClickable(false);status.setMinimumHeight(0);}
         if(!error&&("正在思考".equals(msg)||"正在生成".equals(msg))&&partial!=null&&
-                (!partial.body.isEmpty()||!partial.thought.isEmpty()))msg="";
+                (!partial.body.isEmpty()||partial.hasNote()))msg="";
         if(!msg.contentEquals(status.getText()))status.setText(msg);
         status.setTextColor(error?RED:MOSS);
         boolean quiet=!error&&(msg.isEmpty()||msg.equals("可继续对话")||msg.startsWith("已连接 · "));
@@ -517,7 +570,7 @@ public final class Phone extends Activity {
     }
     private void after(long ms){
         main.removeCallbacks(tick);
-        if(active&&!blue&&!changing&&!stoppedRetries)main.postDelayed(tick,ms);
+        if(active&&!blue&&!changing&&!stoppedRetries)main.postDelayed(tick,syncPending&&identified?Math.min(ms,155):ms);
     }
     private final Runnable tick=()->{if(!job&&active){refresh();}};
     private void run(Work work,Result done){run(work,done,this::fault);}
@@ -535,9 +588,13 @@ public final class Phone extends Activity {
                 if(!active||stamp!=generation)return;
                 job=false;
                 state=archive!=null?archive.state:null;
-                if(value instanceof Exception){rejected.accept((Exception)value);return;}
-                failures=0;
-                done.done(value);
+                try{
+                    if(value instanceof Exception){rejected.accept((Exception)value);return;}
+                    failures=0;done.done(value);
+                }finally{
+                    if(syncPending&&!job&&!blue&&!disconnected&&!stoppedRetries)after(155);
+                    indicate();
+                }
             };
             main.post(()->{
                 if(!active&&documentPause&&stamp==generation)pausedResult=deliver;
@@ -573,13 +630,11 @@ public final class Phone extends Activity {
             error instanceof SSLException?"TLS 验证失败，请检查证书和私有入口。":"连接中断，恢复后将重新读取状态。";
         if(state==null){frame("offline");add(root,button("重新读取",false,this::restore),FULL,dp(50),0,12);notice(msg,true);return;}
         if(!state.paired()){
-            main.removeCallbacks(tick);resetRetry();identified=false;disconnectStream();
+            main.removeCallbacks(tick);resetRetry();identified=false;disconnectStream();Continuity.connected(this,false);
             login();notice(msg,true);return;
         }
         if(state.uncertain()){
-            unsent="";
-            msg="上次提交未确认。正在核对历史，不会重发。";
-            if(draft!=null)draft.setText("");
+            msg="上次提交未确认，正在核对。";
         }
         if(!unsent.isEmpty()&&draft!=null&&!state.uncertain())draft.setText(unsent);
         unsent="";
@@ -602,7 +657,9 @@ public final class Phone extends Activity {
         return Math.min(24000L,1800L<<Math.min(4,attempt));
     }
     @Override protected void onCreate(Bundle saved){
-        super.onCreate(saved);radio=new Radio(this);notices=new Notices(this);
+        super.onCreate(saved);
+        picker=new Picker(this,this::showFiles,msg->notice(msg,true));
+        radio=new Radio(this);notices=new Notices(this);
         blue=saved!=null&&saved.getBoolean("localChat",false);
         stone=new Stone(getResources().getDisplayMetrics().density);
         vault=new DeviceSpace(new Vault(getApplicationContext()),Takeover::reconcile);
@@ -630,8 +687,49 @@ public final class Phone extends Activity {
         super.onSaveInstanceState(bundle);
         bundle.putBoolean("localChat",blue);
     }
+    @Override protected void onResume(){
+        super.onResume();foreground=true;if(meter!=null)meter.resume();
+    }
+    @Override protected void onPause(){
+        foreground=false;if(meter!=null)meter.pause();super.onPause();
+    }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);setIntent(intent);
+        if(active)goToNotice();
+    }
+    private boolean goToNotice(){
+        String route=Notices.consume(this,getIntent());if(route.isEmpty())return false;
+        if(page!=null&&route.equals(page.route)&&active&&foreground){
+            panels.clear();return false;
+        }
+        String[] keys=route.split("#",-1);
+        if(keys.length==2&&keys[0].equals("local")){
+            handoff();resetSurface();exchange=null;stopping=false;blue=true;blankRemote=false;
+            frame("loading");openBlue(c->c.select(keys[1]));return true;
+        }
+        if(keys.length!=3||keys[2].isEmpty())return false;
+        Continuity.foreground();resetSurface();exchange=null;stopping=false;blue=blankRemote=false;
+        frame("loading");notice("正在连接",false);
+        run(h->{
+            if(!route.equals(h.state.route(keys[2]))||vault.paused()||!h.state.paired())return null;
+            h.reconnect(0);
+            HistorySource source=new HistorySource.Remote(h);
+            Host.Snapshot latest=source.page(keys[2],Pages.Budget.of(h.state).count(),-1,null);
+            source.select(keys[2]);return latest;
+        },v->{
+            if(v==null){restore();devices();return;}
+            identified=true;disconnected=false;Continuity.connected(this,true);room((Host.Snapshot)v);
+        });
+        return true;
+    }
     @Override protected void onStart(){
-        super.onStart();main.removeCallbacks(restRadio);systemPage=false;active=true;Nearby.foreground=true;backup.resume();
+        super.onStart();viewer=new java.lang.ref.WeakReference<>(this);main.removeCallbacks(restRadio);systemPage=false;active=true;Nearby.foreground=true;backup.resume();
+        if(!blue&&!blankRemote&&!"list".equals(view))Continuity.foreground();
+        if(goToNotice())return;
+        if(!blue&&Continuity.exhausted(state)&&!stoppedRetries){
+            stoppedRetries=disconnected=true;identified=false;job=false;
+            notice("连接已中断 · 点此重试",true);status.setMinimumHeight(dp(44));status.setOnClickListener(v->reconnectManually());return;
+        }
         if(importResult!=null){Runnable read=importResult;importResult=null;main.post(read);}
         if(documentPause){
             documentPause=false;
@@ -639,29 +737,34 @@ public final class Phone extends Activity {
             if(pausedResult!=null){
                 Runnable deliver=pausedResult;pausedResult=null;deliver.run();return;
             }
-            if(!blue&&state!=null&&state.paired()&&!"paused".equals(view))after(2500);
+            if(!blue&&state!=null&&state.paired()&&!"paused".equals(view))after(150);
             return;
+        }
+        if(!searching.isEmpty()&&remoteHistory!=null){
+            job=false;requestHits((SessionRows)remoteHistory.getAdapter(),false);return;
         }
         if(stoppedRetries&&!blue){job=false;return;}
         generation++;job=false;identified=false;if(blue){if("list".equals(view))select("");else openBlue(null);}else restore();
     }
-    private final Runnable restRadio=()->{if(!active)SERIAL.execute(()->{if(!Nearby.foreground)Nearby.idle();});};
+    private final Runnable restRadio=()->{if(!active)SERIAL.execute(()->{if(!Nearby.foreground&&!Continuity.owns())Nearby.idle();});};
     @Override protected void onStop(){
-        active=false;Nearby.foreground=false;radio.stop();main.removeCallbacks(restRadio);main.postDelayed(restRadio,10000);documentPause=systemPage||backup.picking()||importing!=null||permissionResult!=null||(nearbyPicker!=null&&nearbyPicker.pause());backup.pause();main.removeCallbacks(tick);
+        foreground=false;if(meter!=null)meter.pause();handoff();active=false;searchEpoch++;loadingHits=false;warmEpoch++;pageEpoch++;paging=false;holding=false;
+        if(spinner!=null)spinner.setVisibility(View.GONE);
+        Nearby.foreground=false;radio.stop();main.removeCallbacks(restRadio);main.postDelayed(restRadio,10000);documentPause=posting||picker.picking()||systemPage||backup.picking()||importing!=null||permissionResult!=null||(nearbyPicker!=null&&nearbyPicker.pause());backup.pause();main.removeCallbacks(tick);
         disconnectStream();
         if(documentPause){super.onStop();return;}
         if(nearbyPicker!=null)nearbyPicker.close();
         panels.clear();pausedResult=null;generation++;if(!blue&&!identified)Nearby.cancelOpening();
-        stopBlue();changing=false;eye.phase(0,0);
+        changing=false;eye.phase(0,0);
         modeTitle.setText(EyeActions.title(blue));
         if(send!=null)send.setEnabled(false);
         // A completed background write must not reappear as an unsent draft.
         unsent="";
         super.onStop();
     }
-    @Override protected void onDestroy(){if(nearbyPicker!=null)nearbyPicker.close();super.onDestroy();}
+    @Override protected void onDestroy(){transfer++;picker.destroy();if(nearbyPicker!=null)nearbyPicker.close();super.onDestroy();}
     private void restore(){
-        notice("正在读取本机状态…",false);
+        if(!blankRemote)notice("正在读取本机状态…",false);
         run(h->{
             if(!h.state.ticketId.isEmpty()||!h.state.secret.isEmpty()||!h.state.code.isEmpty()){
                 h.state.clearTicket();h.save();
@@ -677,6 +780,7 @@ public final class Phone extends Activity {
             }
             if(!((String)v).isEmpty())syncNote=(String)v;
             if(state.paired())refresh();
+            else if(blankRemote&&page!=null){notice("",false);send.setEnabled(true);}
             else login();
         });
     }
@@ -866,6 +970,37 @@ public final class Phone extends Activity {
             }catch(Exception e){main.post(()->{if(active&&generation==key&&panels.current(parent))Toast.makeText(this,"设备空间暂时无法读取。",Toast.LENGTH_SHORT).show();});}
         });
     }
+    private int qualityColor(double score){
+        double k=Math.min(1,Math.max(0,score));
+        return android.graphics.Color.rgb((int)(157-78*k),(int)(72+34*k),(int)(60+24*k));
+    }
+    private final class Meter extends LinearLayout implements Runnable {
+        final TextView latency=text("延时 —",12,DIM,false),rate=text("速率 —",12,DIM,false);
+        final boolean current;
+        Meter(DeviceSpace.Row row){
+            super(Phone.this);setOrientation(HORIZONTAL);setPadding(dp(32),0,dp(8),dp(6));current=row.active;
+            add(this,latency,0,AUTO,4,0);add(this,rate,0,AUTO,6,0);
+        }
+        public void onVisibilityAggregated(boolean shown){
+            super.onVisibilityAggregated(shown);if(shown)resume();else pause();
+        }
+        protected void onDetachedFromWindow(){pause();if(meter==this)meter=null;super.onDetachedFromWindow();}
+        void pause(){removeCallbacks(this);}
+        void resume(){pause();if(current&&active&&foreground&&isShown())run();}
+        public void run(){
+            if(!current||!active||!foreground||!isAttachedToWindow()||!isShown())return;
+            Pages.Budget b=state!=null&&state.paired()&&identified&&!disconnected&&!stoppedRetries&&
+                !"paused".equals(view)?Pages.Budget.of(state):null;
+            long ms=b==null?0:b.latency();double mb=b==null?0:b.rate();
+            latency.setText(ms>0?"延时 "+ms+"ms":"延时 —");rate.setText("速率 "+Pages.Budget.label(mb));
+            latency.setTextColor(ms>0?qualityColor(1-(ms-50)/500.0):DIM);
+            rate.setTextColor(mb>0?qualityColor(Math.log10(1+mb*100)/2):DIM);
+            postDelayed(this,1800);
+        }
+    }
+    private void linkQuality(LinearLayout body,Dialog owner,DeviceSpace.Row row){
+        Meter bar=new Meter(row);if(row.active)meter=bar;add(body,bar,FULL,AUTO,0,0);
+    }
     private void showDevices(List<DeviceSpace.Row> rows){
         Dialog d=new Dialog(this);d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout body=stack(true);body.setPadding(dp(16),dp(22),dp(16),dp(28));
@@ -891,7 +1026,7 @@ public final class Phone extends Activity {
             Button options=button("⋯",false,()->{});
             options.setOnClickListener(v->deviceOptions(row,target,v));
             options.setContentDescription(label+" · 管理");add(line,options,dp(48),dp(48),0,0);
-            add(body,line,FULL,AUTO,0,2);
+            add(body,line,FULL,AUTO,0,2);linkQuality(body,d,row);
         }
         d.setContentView(list);d.setCanceledOnTouchOutside(true);
         Window window=d.getWindow();window.setBackgroundDrawable(surface(CHALK,18));window.setGravity(Gravity.START);
@@ -953,7 +1088,7 @@ public final class Phone extends Activity {
     }
     private void disconnect(){
         if(!active||changing||blue)return;
-        resetSurface();int key=generation;disconnected=false;
+        Continuity.connected(this,false);blankRemote=false;resetSurface();int key=generation;disconnected=false;
         frame("loading");savedText=draftId="";state=null;
         SERIAL.execute(()->{
             if(key!=generation)return;
@@ -966,7 +1101,7 @@ public final class Phone extends Activity {
     }
     private void switchDevice(String id,boolean repair,boolean remove){
         if(!active||changing||blue)return;
-        resetSurface();int key=generation;disconnected=false;failures=0;
+        Continuity.connected(this,false);blankRemote=false;resetSurface();int key=generation;disconnected=false;failures=0;
         frame("loading");savedText=draftId="";state=null;limit=12;
         notice("正在切换…",false);
         SERIAL.execute(()->{
@@ -982,16 +1117,17 @@ public final class Phone extends Activity {
         });
     }
     private void refresh(){
-        if(!active||blue||changing||job||state==null||view.equals("paused"))return;
+        if(!active||blue||changing||job||state==null||view.equals("paused")||!searching.isEmpty())return;
         if(!state.paired()){login();return;}
         if(stoppedRetries)return;
-        final boolean register=!identified;
-        if(register)connecting();
+        syncPending=false;final boolean register=!identified;
+        if(register&&(!blankRemote||linkRetries>0))connecting();indicate();
+        final boolean blank=blankRemote;
         final int pathAttempt=Math.max(0,failures-1);
         final boolean[] changedPath={false};
         Host.Snapshot previous=page;
         final int count=limit;
-        final long window=historyWindow;
+        final long window=-1;
         final JsonObject[] observed=new JsonObject[1];
         run(h->{
             if(!h.state.lastGrant.isEmpty()&&(register||h.state.change.isEmpty())){
@@ -1005,6 +1141,7 @@ public final class Phone extends Activity {
                     if(!name.isEmpty()){h.state.hostName=name;h.save();}
                 }
             }
+            if(blank)return Boolean.TRUE;
             if(!h.state.creating.isEmpty()&&h.state.create&&!h.state.uncertain()&&h.state.lastGrant.isEmpty())h.newConversation(false);
             if(h.state.sid.isEmpty())return new HistorySource.Remote(h).list(40,null);
             if(window<0&&!register&&previous!=null&&(!previous.locked||previous.running)&&
@@ -1012,8 +1149,12 @@ public final class Phone extends Activity {
                &&previous.unchanged(h.live(h.state.sid)))return previous;
             return new HistorySource.Remote(h).page(h.state.sid,count,window,previous);
         },v->{
-            boolean restored=disconnected;disconnected=false;identified=true;observe(true);
-            if(v instanceof List<?>||channel!=null&&channel.healthy()||historyWindow>=0)resetRetry();
+            boolean restored=disconnected;disconnected=false;identified=true;observe(true);Continuity.connected(this,true);
+            if(Boolean.TRUE.equals(v)){
+                resetRetry();if(send!=null)send.setEnabled(true);
+                notice("",false);return;
+            }
+            if(v instanceof List<?>||channel!=null&&channel.healthy())resetRetry();
             if(observed[0]!=null)syncNote=Host.text(observed[0],"note");
             if(v instanceof Host.Snapshot){
                 room((Host.Snapshot)v);
@@ -1029,11 +1170,13 @@ public final class Phone extends Activity {
     private final class SessionRows extends BaseAdapter {
         List<?> rows;
         final boolean create=blue||state.create;
+        HistorySource.Hits results;
         String pendingSid=blue?"":state.pendingSid;
         boolean more;
         final HistorySource.Days days=new HistorySource.Days();
         SessionRows(List<?> rows){this.rows=rows;days.rebuild(rows);more=rows instanceof Host.Catalog&&((Host.Catalog)rows).more;}
         void next(){
+            if(!searching.isEmpty()){if(results!=null&&results.more&&!loadingHits)requestHits(this,true);return;}
             if(!active||job||!more||remoteHistory==null||remoteHistory.getAdapter()!=this||rows.isEmpty())return;
             final JsonObject last=(JsonObject)rows.get(rows.size()-1);
             loadCatalog(last,v->{
@@ -1049,8 +1192,11 @@ public final class Phone extends Activity {
                 notice("未能加载更多，滑动重试",true);
             });
         }
-        public int getCount(){return days.visible.size()+(more?1:0);}
-        public JsonObject getItem(int position){return position==days.visible.size()?null:days.visible.get(position);}
+        public int getCount(){return results!=null?results.size()+(results.more?1:0):days.visible.size()+(more?1:0);}
+        public JsonObject getItem(int position){
+            if(results!=null)return position>=results.size()?null:results.get(position);
+            return position==days.visible.size()?null:days.visible.get(position);
+        }
         public long getItemId(int position){return position;}
         public int getViewTypeCount(){return 3;}
         public int getItemViewType(int i){return getItem(i)==null?2:HistorySource.Days.header(getItem(i))?1:0;}
@@ -1073,7 +1219,7 @@ public final class Phone extends Activity {
                 h.setSingleLine();h.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 h.setPadding(dp(6),0,dp(6),0);
                 JsonObject header=getItem(position);
-                if(header==null){h.setText("加载更早会话");return h;}
+                if(header==null){h.setText("加载更多");return h;}
                 int total=header.get("count").getAsInt(),count=header.get("shown").getAsInt();
                 String label=Host.text(header,"label");
                 h.setText((count==total?"▾  ":"▸  ")+label+"   "+(count>0&&count<total?count+"/":"")+total);
@@ -1097,7 +1243,9 @@ public final class Phone extends Activity {
             String action=id(position).equals(pendingSid)?"核对回执":busy?"进行中":"查看会话";
             long when=row.get("updatedAt").getAsLong();
             if(row.has("rounds"))action=row.get("rounds").getAsInt()+" 轮";
-            detail.setText(when==0?action:action+"  ·  "+android.text.format.DateUtils.getRelativeTimeSpanString(when));
+            String snippet=Host.text(row,"snippet");
+            detail.setMaxLines(2);detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            detail.setText(!snippet.isEmpty()?snippet:when==0?action:action+"  ·  "+android.text.format.DateUtils.getRelativeTimeSpanString(when));
             return card;
         }
         void refresh(List<?> next){
@@ -1126,7 +1274,63 @@ public final class Phone extends Activity {
             }catch(Exception e){main.post(()->{if(active&&generation==stamp&&blue){job=false;failed.accept(e);}});}
         });
     }
+    private void requestHits(SessionRows adapter,boolean append){
+        if(!active||remoteHistory==null||adapter!=remoteHistory.getAdapter()||searching.isEmpty())return;
+        int stamp=generation,op=++searchEpoch;loadingHits=true;
+        final int offset=append?adapter.results.size():0;
+        final String query=searching;
+        final boolean independent=blue;
+        final Host.State copy=blue?null:state.reader();
+        HistorySource.Cancel cancel=()->!active||stamp!=generation||op!=searchEpoch;
+        SEARCH.execute(()->{
+            if(cancel.stale())return;
+            try{
+                HistorySource source=independent?new HistorySource.Local(local):new HistorySource.Remote(new Host(copy,s->{}));
+                HistorySource.Hits result=source.search(query,offset,20,cancel);
+                main.post(()->{
+                    if(cancel.stale()||remoteHistory==null||adapter!=remoteHistory.getAdapter())return;
+                    loadingHits=false;
+                    if(append){
+                        Set<String> ids=new HashSet<>();
+                        for(JsonObject old:adapter.results)ids.add(Host.text(old,"sessionId"));
+                        for(JsonObject item:result)if(ids.add(Host.text(item,"sessionId")))adapter.results.add(item);
+                        adapter.results.more=result.more&&adapter.results.size()>offset;
+                    }else adapter.results=result;
+                    adapter.notifyDataSetChanged();if(!append)remoteHistory.setSelection(0);
+                    notice(result.titleOnly?"仅搜索标题和工作区":adapter.results.isEmpty()?"未找到会话":result.capped&&!result.more?"请缩小搜索范围":"",false);
+                });
+            }catch(Exception e){main.post(()->{
+                if(cancel.stale())return;
+                loadingHits=false;notice(e instanceof Host.Failure?e.getMessage():"搜索暂不可用",true);
+            });}
+        });
+    }
+    private EditText searchBox(){
+        EditText field=input("搜索会话",false);
+        field.setSingleLine();field.setTextSize(14);field.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(500)});
+        field.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int a,int n,int m){}
+            public void afterTextChanged(android.text.Editable s){}
+            public void onTextChanged(CharSequence s,int a,int n,int m){
+                if(remoteHistory==null||!field.isAttachedToWindow())return;
+                SessionRows adapter=(SessionRows)remoteHistory.getAdapter();
+                if(pendingSearch!=null)main.removeCallbacks(pendingSearch);
+                searchEpoch++;loadingHits=false;searching=s.toString().trim();main.removeCallbacks(tick);
+                adapter.results=searching.isEmpty()?null:new HistorySource.Hits();
+                adapter.notifyDataSetChanged();notice("",false);
+                if(searching.isEmpty()){after(10000);return;}
+                pendingSearch=()->requestHits(adapter,false);main.postDelayed(pendingSearch,240);
+            }
+        });
+        field.setOnEditorActionListener((v,id,e)->{
+            if(id!=EditorInfo.IME_ACTION_SEARCH)return false;
+            ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(v.getWindowToken(),0);return true;
+        });
+        return field;
+    }
     private void sessions(List<?> rows){
+        if(!searching.isEmpty())return;
         if(rows.isEmpty()&&remoteHistory==null&&"list".equals(view)){
             notice("",false);after(10000);return;
         }
@@ -1142,14 +1346,14 @@ public final class Phone extends Activity {
                 adapter.refresh(rows);notice("",false);after(10000);return;
             }
         }
+        if(!blue&&page!=null&&(page.running||channel!=null&&channel.running()))handoff();
         frame("list");
         notice("",false);
         if(blue)eye.phase(1,0xff158cff);
-        if(blue||state.create){
-            LinearLayout header=stack(false);header.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
-            add(header,button("新会话",false,this::createRoom),AUTO,dp(48),0,0);
-            add(root,header,FULL,AUTO,0,6);
-        }
+        LinearLayout header=stack(false);header.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+        if(!rows.isEmpty()&&(blue||state.searchV1))add(header,searchBox(),0,dp(46),1,0);
+        if(blue||state.create)add(header,button("新会话",false,this::createRoom),AUTO,dp(48),0,0);
+        add(root,header,FULL,AUTO,0,6);
         if(rows.isEmpty()){
             add(root,art(R.drawable.welcome),FULL,dp(96),0,40);
             add(root,text("尚无会话。",15,DIM,false),FULL,AUTO,0,20);
@@ -1163,6 +1367,10 @@ public final class Phone extends Activity {
             remoteHistory.setOnScrollListener(new AbsListView.OnScrollListener(){
                 public void onScrollStateChanged(AbsListView l,int mode){}
                 public void onScroll(AbsListView l,int first,int visible,int total){
+                    if(!searching.isEmpty()){
+                        if(first>0&&first+visible>=total-3)adapter.next();
+                        return;
+                    }
                     if(first>0)main.removeCallbacks(tick);
                     else if(!job&&total<=40)after(10000);
                     if(adapter.more&&first>0&&visible+first>=total-4&&adapter.days.visible.size()>20)adapter.next();
@@ -1206,7 +1414,7 @@ public final class Phone extends Activity {
     private void createRoom(){
         if(blue){
             if(job||busyLocal())return;
-            panels.clear();blueEnd=-1;windows.clear();openBlue(HistorySource.Local::create);return;
+            panels.clear();openBlue(HistorySource.Local::create);return;
         }
         if(job||changing||blue||state==null||!state.paired()||!state.create)return;
         if(!state.creating.isEmpty()){
@@ -1220,24 +1428,25 @@ public final class Phone extends Activity {
                     return null;},v->refresh())).create();
             alert(alert);return;
         }
-        panels.clear();notice("正在创建会话…",false);
+        blankRemote=false;panels.clear();notice("正在创建会话…",false);
         run(h->new HistorySource.Remote(h).create(),v->{
-            if(Boolean.TRUE.equals(v)){limit=12;historyWindow=-1;windows.clear();frame("loading");}
+            if(Boolean.TRUE.equals(v)){limit=12;frame("loading");}
             refresh();
         });
     }
     private void select(String id){
         if(job)return;
+        if(!searching.isEmpty()){searchEpoch++;loadingHits=false;}
         if(blue){
             if(busyLocal())return;
             panels.clear();
             if(id.isEmpty())loadCatalog(null,r->sessions((List<?>)r),e->notice("历史暂不可用",true));
-            else{blueEnd=-1;windows.clear();openBlue(c->c.select(id));}
+            else{if(page!=null&&id.equals(page.id))frame("loading");openBlue(c->c.select(id));}
             return;
         }
         panels.clear();
         final String owner=state.route(state.sid);
-        final int count=state.endpoint.startsWith("bt://")?8:12;
+        final int count=state.summaryV1?Pages.Budget.of(state).count():state.endpoint.startsWith("bt://")?8:12;
         notice("正在读取…",false);
         run(h->{
             if(!owner.equals(h.state.route(h.state.sid)))throw new Host.Failure("设备已切换。");
@@ -1247,9 +1456,12 @@ public final class Phone extends Activity {
             // The selection becomes authoritative only after a verified read.
             source.select(id);return next;
         },v->{
-            limit=count;historyWindow=-1;windows.clear();
+            limit=count;blankRemote=false;
             if(v==null)login();
-            else if(v instanceof Host.Snapshot)room((Host.Snapshot)v);
+            else if(v instanceof Host.Snapshot){
+                if(page!=null&&page.route.equals(((Host.Snapshot)v).route))frame("loading");
+                room((Host.Snapshot)v);
+            }
             else sessions((List<?>)v);
         },e->{
             if(state==null||!state.paired()||e instanceof SSLException){fault(e);return;}
@@ -1275,7 +1487,66 @@ public final class Phone extends Activity {
     private final LinkedHashMap<String,Bubble> cards=new LinkedHashMap<>();
     private int channelGeneration;
     private long retryAt;
-    private String pendingText="";
+    private String pendingText="",submittedText="",submittedRoute="",liveNote="";
+    private volatile int warmEpoch;
+    private void warmLast(){
+        if(page==null||page.id.isEmpty()||page.running||partial!=null||paging||posting||exchange!=null)return;
+        final Pages.Budget budget=Pages.Budget.of(blue?null:state);
+        if(!budget.spare()||Runtime.getRuntime().maxMemory()<96L*1024*1024)return;
+        final int marker=++warmEpoch;
+        final Host.Snapshot live=page;
+        history.postDelayed(()->{
+            if(marker!=warmEpoch||!budget.spare()||live!=page||!active||job||disconnected&&!blue||
+               paging||posting||partial!=null||exchange!=null||!pages.atTail(page,blue)||history.canScrollVertically(1))return;
+            for(int i=live.parts.size()-1;i>=0;i--){
+                Follow.Part part=live.parts.get(i);
+                Bubble row=cards.get(part.key);
+                if(row==null||part.noteSize<=0||part.noteSize>12000||part.notes.size()!=1)continue;
+                if(row.note.isEmpty()&&!row.readingNote&&!transcript.visible(part))loadNote(row,true);
+                break;
+            }
+        },750);
+    }
+    private void loadNote(Bubble row){loadNote(row,false);}
+    private void loadNote(Bubble row,boolean warm){
+        Follow.Part part=row.shown;
+        if(!warm&&!transcript.visible(part)||part.notes.isEmpty()||row.readingNote)return;
+        if(part.notes.get(0)<0){
+            // A single multiplexed feed owns approvals. On explicit disclosure,
+            // subscribe to a fresh snapshot of just this running attempt.
+            if(channel!=null&&!part.key.equals(liveNote)&&pending==null){
+                liveNote=part.key;disconnectStream();watch();
+            }
+            return;
+        }
+        final int stamp=generation;
+        final String route=page.route,id=page.id;
+        final boolean localMode=blue;
+        final Host.State copy=localMode?null:state.reader();
+        row.readingNote=true;
+        final int marker=warmEpoch;
+        (warm?PREFETCH:localMode?BLUE_IO:BACKFILL).execute(()->{
+            StringBuilder out=new StringBuilder();
+            boolean ok=true;
+            try{
+                HistorySource reader=localMode?new HistorySource.Local(local):new HistorySource.Remote(new Host(copy,ignored->{}));
+                for(long n:part.notes){
+                    if(stamp!=generation||warm&&(marker!=warmEpoch||!Pages.Budget.of(copy).spare())){ok=false;break;}
+                    if(out.length()>0)out.append('\n');
+                    out.append(reader.summary(id,n));
+                }
+            }catch(Exception e){ok=false;}
+            final String result=ok?out.toString():"";
+            main.post(()->{
+                row.readingNote=false;
+                if(!active||generation!=stamp||page==null||!route.equals(page.route)||cards.get(part.key)!=row||
+                   row.shown==null||!row.shown.notes.equals(part.notes))return;
+                boolean open=transcript.visible(row.shown);
+                if(!open&&(!warm||marker!=warmEpoch||result.length()>12000))return;
+                row.note=result;row.noteFailed=!warm&&result.isEmpty();if(open)row.presentation();
+            });
+        });
+    }
     private View empty;
     private class Bubble {
         final LinearLayout card=stack(true),actions=stack(false);
@@ -1295,7 +1566,7 @@ public final class Phone extends Activity {
                 for(int direction:new int[]{-1,1}){
                     if(direction==1)add(pager,text("",12,DIM,false),AUTO,AUTO,0,0);
                     Button nav=button(direction==-1?"上一段":"下一段",false,()->{
-                        String now=label==body?shown.body:shown.thought;
+                        String now=label==body?shown.body:noteBody();
                         slice.go(now,slice.index(now,streaming)+direction,streaming);
                         segment(label,pager,slice,now);
                         history.post(()->{if(history!=null&&label.isAttachedToWindow())history.scrollTo(0,card.getTop()+label.getTop()-dp(10));});
@@ -1309,6 +1580,48 @@ public final class Phone extends Activity {
             if(!current.contentEquals(labelPage.getText()))labelPage.setText(current);
             pager.getChildAt(2).setEnabled(at+1<total);
         }
+        int piece=-1;
+        String pieceText="";
+        boolean fetching;
+        void renderPiece(){
+            int count=(shown.units+Segments.SIZE-1)/Segments.SIZE;
+            if(piece<0){piece=count-1;pieceText=shown.body;}
+            body.setText(pieceText);bodyPage.setVisibility(View.VISIBLE);
+            if(bodyPage.getChildCount()==0){
+                add(bodyPage,button("上一段",false,()->fetchPiece(-1)),0,dp(48),1,0);
+                add(bodyPage,text("",12,DIM,false),AUTO,AUTO,0,0);
+                add(bodyPage,button("下一段",false,()->fetchPiece(1)),0,dp(48),1,0);
+            }
+            bodyPage.getChildAt(0).setEnabled(!fetching&&piece>0);
+            bodyPage.getChildAt(2).setEnabled(!fetching&&piece+1<count);
+            ((TextView)bodyPage.getChildAt(1)).setText(fetching?" … ":"  "+(piece+1)+" / "+count+"  ");
+        }
+        void fetchPiece(int direction){
+            if(fetching||blue||page==null||!active)return;
+            int target=piece+direction;
+            if(target<0||(long)target*Segments.SIZE>=shown.units)return;
+            fetching=true;renderPiece();
+            final Host.State read=state.reader();
+            final Follow.Part src=shown;
+            final int stamp=generation;
+            BACKFILL.execute(()->{
+                String answer="";
+                try{if(stamp==generation)answer=new Host(read,x->{}).segment(read.sid,src.seq,target,src.units);}
+                catch(Exception ignored){}
+                final String value=answer;
+                main.post(()->{
+                    fetching=false;
+                    if(!active||generation!=stamp||cards.get(src.key)!=this||shown.seq!=src.seq)return;
+                    if(value.isEmpty())notice("读取失败，请重试",true);
+                    else{piece=target;pieceText=value;}
+                    renderPiece();
+                    if(!value.isEmpty())history.post(()->{if(history!=null&&card.getParent()==chat)history.scrollTo(0,card.getTop()+body.getTop()-dp(10));});
+                });
+            });
+        }
+        String note="";
+        boolean readingNote,noteFailed;
+        String noteBody(){return shown.notes.isEmpty()?shown.thought:note;}
         Follow.Part shown;
         boolean streaming;
         Bubble(Follow.Part part){
@@ -1329,7 +1642,18 @@ public final class Phone extends Activity {
                 body.setMaxWidth(Math.max(dp(180),Math.round(root.getWidth()*.78f)));
             }
             disclosure=button("思考过程",false,()->{
-                if(shown!=null){transcript.toggle(shown);presentation();}
+                if(shown!=null){
+                    boolean open=transcript.toggle(shown);
+                    noteFailed=false;
+                    if(!open){
+                        note="";thought.setText("");
+                        if(shown.key.equals(liveNote)){
+                            liveNote="";
+                            if(channel!=null&&pending==null){disconnectStream();watch();}
+                        }
+                    }
+                    presentation();
+                }
             });
             disclosure.setTextSize(12);disclosure.setTextColor(DIM);disclosure.setMinHeight(0);disclosure.setMinimumHeight(0);
             disclosure.setPadding(0,0,dp(14),0);disclosure.setIncludeFontPadding(false);disclosure.setSingleLine(true);
@@ -1344,30 +1668,35 @@ public final class Phone extends Activity {
         }
         void presentation(){
             boolean open=transcript.visible(shown);
-            disclosure.setVisibility(shown.thought.isEmpty()?View.GONE:View.VISIBLE);
+            disclosure.setVisibility(shown.hasNote()?View.VISIBLE:View.GONE);
             disclosure.setText(open?"思考过程  ▴":"思考过程  ▾");
             disclosure.setContentDescription(open?"收起思考过程":"展开思考过程");
             thought.setVisibility(open?View.VISIBLE:View.GONE);
-            if(open)segment(thought,thoughtPage,reasoning,shown.thought);else thoughtPage.setVisibility(View.GONE);
+            if(open){
+                if(noteBody().isEmpty()&&!noteFailed)loadNote(this);
+                String actual=noteBody();
+                segment(thought,thoughtPage,reasoning,actual.isEmpty()?(noteFailed?"读取失败，请重试":"加载中…"):actual);
+            }else thoughtPage.setVisibility(View.GONE);
         }
         void bind(Follow.Part part,boolean live){
             if(part.receipt){
                 if(shown==null||!shown.body.equals(part.body))body.setText(part.body);
                 shown=part;return;
             }
-            if(shown!=null&&shown.body.equals(part.body)&&shown.thought.equals(part.thought)&&streaming==live&&shown.key.equals(part.key))return;
+            if(shown!=null&&shown.body.equals(part.body)&&shown.thought.equals(part.thought)&&shown.notes.equals(part.notes)&&streaming==live&&shown.key.equals(part.key))return;
             boolean delta=live&&streaming&&shown!=null;
             boolean sameBody=delta&&shown.body.equals(part.body);
-            boolean changedSummary=!delta||shown.thought.isEmpty()!=part.thought.isEmpty()||
+            if(shown!=null&&!shown.notes.equals(part.notes)){note="";noteFailed=false;}
+            boolean changedSummary=!delta||shown.hasNote()!=part.hasNote()||!shown.notes.equals(part.notes)||
                     (transcript.visible(part)&&!shown.thought.equals(part.thought));
             shown=part;streaming=live;
             if(changedSummary)presentation();
             if(sameBody)return;
             body.setVisibility(part.body.isEmpty()?View.GONE:View.VISIBLE);
             if(!delta){actions.removeAllViews();tools.setVisibility(View.GONE);}
-            if(live||part.user||part.body.length()>Segments.SIZE){
-                segment(body,bodyPage,reading,part.body);
-                if(!live&&!part.user&&part.body.length()>Segments.SIZE)add(actions,button("复制当前段",false,()->{
+            if(live||part.user||part.body.length()>Segments.SIZE||part.units>0){
+                if(part.units>0)renderPiece();else segment(body,bodyPage,reading,part.body);
+                if(!live&&!part.user&&(part.body.length()>Segments.SIZE||part.units>0))add(actions,button("复制当前段",false,()->{
                     android.content.ClipboardManager clip=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
                     clip.setPrimaryClip(android.content.ClipData.newPlainText("回答片段",body.getText().toString()));
                     notice("已复制当前段",false);
@@ -1412,10 +1741,12 @@ public final class Phone extends Activity {
         },140);
     }
     private void watch(){
-        if(channel!=null||!active||page==null||!"room".equals(view)||SystemClock.elapsedRealtime()<retryAt)return;
+        if(channel!=null||!active||page==null||page.id.isEmpty()||!"room".equals(view)||SystemClock.elapsedRealtime()<retryAt)return;
         final int generation=++channelGeneration;
         try{
-            Host replica=new Host(state,s->{});
+            Continuity.foreground();
+            Host replica=new Host(state.reader(),s->{});
+            final String owner=page.route;
             channel=new Follow(replica,page,new Follow.Listener(){
                 Follow.Part mostRecent;
                 String phase;
@@ -1436,6 +1767,12 @@ public final class Phone extends Activity {
                         }
                     },48);
                 }
+                public void other(String route,long seq,boolean done){
+                    if(done)main.post(()->notices.complete(route,seq,viewing(route)));
+                }
+                public void completed(long seq){
+                    main.post(()->notices.complete(owner,seq,viewing(owner)));
+                }
                 public void pending(Follow.Approval p){
                     main.post(()->{if(valid()){
                         pending=p;notices.review(p);
@@ -1443,13 +1780,17 @@ public final class Phone extends Activity {
                         if(p!=null)notice("等待你审核工具请求",true);
                     }});
                 }
-                public void sync(){main.post(()->{if(valid()&&!job)after(155);});}
+                public void sync(){main.post(()->{
+                    if(!valid())return;
+                    syncPending=true;
+                    if(!job)after(155);
+                });}
                 public void lost(){main.post(()->{if(valid()){
                     disconnectStream();identified=false;disconnected=true;retryAt=SystemClock.elapsedRealtime()+1800;
                     notice("流连接中断，正在恢复原会话…",true);
-                    if(!job)recoverLink(2100);
+                    if(!job)recoverLink(2100);indicate();
                 }});}
-            });
+            },true,liveNote.isEmpty()?"":liveNote.substring(1));
             channel.start();
         }catch(Exception e){disconnectStream();retryAt=SystemClock.elapsedRealtime()+3000;}
     }
@@ -1480,7 +1821,8 @@ public final class Phone extends Activity {
         run(h->{h.stop(seen);return null;},v->{notice("停止请求已送达",false);refresh();});
     }
     private void updateTail(Follow.Part next){
-        Follow.Part before=partial;partial=next;
+        warmEpoch++;Follow.Part before=partial;partial=next;
+        if(page!=null&&!pages.atTail(page,blue)){pendingText="";return;}
         boolean same=before!=null&&before.key.equals(next.key)&&pendingText.isEmpty();
         pendingText="";
         Bubble tail=same?cards.get(next.key):null;
@@ -1490,16 +1832,21 @@ public final class Phone extends Activity {
         tail.bind(next,true);
         if(bottom)pinTail();
     }
-    private final Runnable toBottom=()->{if(history!=null)history.fullScroll(View.FOCUS_DOWN);};
+    private final Runnable toBottom=()->{
+        if(history!=null&&!holding&&page!=null&&pages.atTail(page,blue)){
+            history.scrollTo(0,chat.getHeight());updateRail();
+        }
+    };
     private void pinTail(){
         history.removeCallbacks(toBottom);history.post(toBottom);
     }
     private void drawHistory(){
         if(chat==null||page==null)return;
-        boolean bottom=cards.isEmpty()||!history.canScrollVertically(1);
-        List<Follow.Part> all=Transcript.group(page.parts);
-        if(!pendingText.isEmpty())all.add(new Follow.Part("sending",true,pendingText,""));
-        if(partial!=null)all.add(partial);
+        boolean live=pages.atTail(page,blue);
+        boolean bottom=!holding&&live&&(cards.isEmpty()||!history.canScrollVertically(1));
+        List<Follow.Part> all=Transcript.group(pages.displayed(page,blue));
+        if(live&&!pendingText.isEmpty())all.add(new Follow.Part("sending",true,pendingText,""));
+        if(live&&partial!=null)all.add(partial);
         if(all.isEmpty()){
             if(empty==null){
                 history.setFillViewport(true);chat.setGravity(Gravity.CENTER);
@@ -1520,34 +1867,109 @@ public final class Phone extends Activity {
             if(chat.getChildAt(index)!=row.card){chat.removeView(row.card);chat.addView(row.card,index);}
             row.bind(part,part==partial);index++;
         }
-        if(bottom)pinTail();
+        if(bottom){pinTail();warmLast();}
     }
 
-    private void compose(LinearLayout row){
+    private String draftRoute(){return page==null?"":page.route;}
+    private void attachments(){
+        if(page==null||page.before>=0||picker.busy()||posting||blue&&busyLocal())return;
+        String route=draftRoute();
+        Sheet sheet=new Sheet();
+        int[] icon={R.drawable.rez_gallery,R.drawable.rez_file,R.drawable.rez_camera};
+        for(int i=0;i<Picker.OPTIONS.length;i++){
+            final int action=i;
+            Button option=button(Picker.OPTIONS[i],false,()->{
+                panels.close(sheet.d);
+                if(active&&route.equals(draftRoute()))picker.launch(route,action);
+            });
+            stone.row(option,false);
+            Drawable graphic=getDrawable(icon[i]).mutate();
+            graphic.setBounds(0,0,dp(21),dp(21));graphic.setTint(INK);
+            option.setCompoundDrawablesRelative(graphic,null,null,null);
+            option.setCompoundDrawablePadding(dp(14));
+            add(sheet.body,option,FULL,dp(48),0,0);
+        }
+        sheet.show(null,null);
+    }
+    private void showFiles(){
+        if(page==null||fileStrip==null)return;
+        String key=drawnRoute=draftRoute();
+        fileRow.removeAllViews();
+        for(Picker.Item item:picker.items(key)){
+            LinearLayout tile=stack(false);tile.setBackground(surface(CHALK,12));tile.setPadding(dp(7),0,0,0);
+            if(item.thumbnail!=null){
+                ImageView image=new ImageView(this);image.setImageBitmap(item.thumbnail);
+                image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                image.setContentDescription(item.file.name);add(tile,image,dp(38),dp(38),0,0);
+            }else{
+                TextView label=text(item.file.name,12,INK,false);label.setSingleLine();
+                label.setMaxWidth(dp(136));label.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                add(tile,label,AUTO,AUTO,0,0);
+            }
+            TextView remove=text("×",20,DIM,false);remove.setGravity(Gravity.CENTER);
+            remove.setContentDescription("移除 "+item.file.name);remove.setFocusable(true);
+            remove.setOnClickListener(v->{
+                if(!posting&&exchange==null&&key.equals(draftRoute()))picker.remove(key,item);
+            });
+            add(tile,remove,dp(48),dp(48),0,0);add(fileRow,tile,AUTO,dp(48),0,0);
+            add(fileRow,new View(this),dp(6),1,0,0);
+        }
+        fileStrip.setVisibility(fileRow.getChildCount()==0?View.GONE:View.VISIBLE);
+    }
+    private void setModelChip(){
+        if(modelChip==null||page==null)return;
+        String label=blue?(blueProvider.modelName.isEmpty()?Blue.display(blueModel):blueProvider.modelName):Blue.display(page.model);
+        if(label.isEmpty())label="选择模型";
+        modelChip.setText(label+"  ⌄");modelChip.setContentDescription("切换模型 · "+label);
+    }
+    private void compose(LinearLayout box){
+        box.setBackground(surface(PAPER,22));box.setPadding(dp(5),dp(2),dp(5),dp(2));
+        fileStrip=new HorizontalScrollView(this);fileStrip.setHorizontalScrollBarEnabled(false);
+        fileRow=stack(false);fileRow.setPadding(dp(6),0,dp(4),0);fileStrip.addView(fileRow);
+        fileStrip.setVisibility(View.GONE);add(box,fileStrip,FULL,AUTO,0,0);
         draft.setBackground(null);draft.setSingleLine(false);draft.setMinLines(1);draft.setMaxLines(5);
-        draft.setTextSize(14);draft.setPadding(dp(14),dp(7),dp(4),dp(7));
-        draft.setIncludeFontPadding(false);draft.setMinHeight(dp(44));
-        row.setBackground(surface(PAPER,24));row.setPadding(0,0,0,0);
-        add(row,send,dp(48),dp(48),0,0);
+        draft.setTextSize(14);draft.setPadding(dp(10),dp(7),dp(10),dp(3));draft.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        draft.setIncludeFontPadding(false);draft.setMinHeight(dp(40));
+        add(box,draft,FULL,AUTO,0,0);
+        LinearLayout tools=stack(false);
+        TextView plus=text("＋",23,INK,false);plus.setGravity(Gravity.CENTER);plus.setContentDescription("添加附件");
+        plus.setFocusable(true);plus.setOnClickListener(v->attachments());
+        plus.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22554433),null,surface(PAPER,24)));
+        add(tools,plus,dp(48),dp(48),0,0);
+        LinearLayout chooser=stack(false);chooser.setPadding(0,dp(8),0,dp(8));
+        chooser.setFocusable(true);chooser.setOnClickListener(v->{
+            if(page==null||posting||changing||blue&&busyLocal())return;
+            if(blue)blueSettings(true);else remoteSettings(false,true);
+        });
+        modelChip=text("",13,INK,false);modelChip.setGravity(Gravity.CENTER);
+        modelChip.setBackground(surface(CHALK,16));modelChip.setPadding(dp(12),0,dp(12),0);
+        modelChip.setSingleLine();modelChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        modelChip.setMaxWidth(dp(Math.max(116,Math.min(270,getResources().getConfiguration().screenWidthDp-148))));
+        modelChip.setOnClickListener(v->chooser.performClick());
+        add(chooser,modelChip,AUTO,dp(32),0,0);add(tools,chooser,AUTO,dp(48),0,0);
+        add(tools,new View(this),0,1,1,0);stone.send(send);add(tools,send,dp(48),dp(48),0,0);
+        add(box,tools,FULL,dp(48),0,0);
     }
     private void room(Host.Snapshot next){
         boolean build=!(blue?"blue":"room").equals(view)||page==null||!next.route.equals(page.route);
         if(build){
             frame(blue?"blue":"room");
 
-            LinearLayout nav=stack(false);
-            older=button("更早",false,()->historyPage(true));
-            newer=button("较新",false,()->historyPage(false));
-            add(nav,older,0,dp(48),1,0);add(nav,newer,0,dp(48),1,0);
-            add(root,nav,FULL,AUTO,0,0);
+
             if(markdown==null)markdown=new Markdown(this);
-            history=new ScrollView(this);
+            history=new ScrollView(this){
+                @Override public boolean dispatchTouchEvent(MotionEvent e){
+                    if(e.getActionMasked()==MotionEvent.ACTION_DOWN){touched=true;removeCallbacks(toBottom);}
+                    if(e.getActionMasked()==MotionEvent.ACTION_MOVE&&getScrollY()==0&&page!=null&&pages.more(page))turnPage(true);
+                    return super.dispatchTouchEvent(e);
+                }
+            };
             chat=stack(true);chat.setGravity(Gravity.START);history.addView(chat);
-            add(root,history,FULL,0,1,0);
+            installViewport();
             approvalButton=button("查看待审批",true,this::review);
             approvalButton.setVisibility(View.GONE);
             compact(root,approvalButton,6);
-            LinearLayout compose=stack(false);
+            LinearLayout compose=stack(true);
             if(blue){
                 blueSetup=button("设置手机 API Key",true,this::blueSettings);
                 compact(root,(Button)blueSetup,8);blueComposer=compose;
@@ -1555,29 +1977,39 @@ public final class Phone extends Activity {
                 if(next.id.equals(localDraftId))draft.setText(localDraft);
                 send=button("发送",false,()->{if(exchange!=null)stopBlue();else askBlue();});
             }else{
-            draft=input("继续当前会话",true);
+            draft=input(next.id.isEmpty()?"输入消息":"继续当前会话",true);
             if(draftId.equals(next.route))draft.setText(savedText);
             else savedText="";
             draftId=next.route;
             send=button("发送",false,()->{if(!state.change.isEmpty())reviewUnknown();else if(page!=null&&page.running)stopTurn();else submit();});
             }
-            add(compose,draft,0,AUTO,1,0);
-            stone.send(send);
-            add(compose,new View(this),dp(8),1,0,0);compose(compose);
+            compose(compose);
             add(root,compose,FULL,AUTO,0,5);
         }
+        if(!blue&&!build&&page!=null&&next.completed>page.cursor&&next.completed>=0)
+            notices.complete(next.route,next.completed,viewing(next.route));
         if(partial!=null&&!next.parts.isEmpty()){
             Follow.Part tail=next.parts.get(next.parts.size()-1);
             if(!tail.user&&!tail.receipt&&(!next.locked||(!partial.body.isEmpty()&&tail.body.equals(partial.body)))){
-                transcript.settle(partial,tail);partial=null;
+                transcript.settle(partial,tail);liveNote="";partial=null;
             }
         }
         if(!next.locked)partial=null;
         if(!pendingText.isEmpty()&&(page==null||next.cursor>page.cursor||next.parts.size()>page.parts.size()))pendingText="";
-        if(page!=next||build){page=next;drawHistory();}
-        if(!blue&&next.before<0)watch();
-        older.setVisibility(next.more&&next.first>0?View.VISIBLE:View.GONE);
-        newer.setVisibility(windows.isEmpty()?View.GONE:View.VISIBLE);
+        if(page!=next||build){
+            boolean pinned=page==null||!history.canScrollVertically(1)&&pages.atTail(page,blue);
+            if(!build)pages.advance(page,next,blue,pinned);
+            page=next;drawHistory();updateRail();
+        }
+        if(!drawnRoute.equals(next.route))showFiles();
+        setModelChip();
+        if(next.matched&&submittedRoute.equals(next.route)){
+            picker.clear(next.route);
+            if(draft!=null&&draft.getText().toString().equals(submittedText))draft.setText("");
+            submittedText=submittedRoute="";
+        }
+        if(!blue&&!next.id.isEmpty()&&next.before<0)watch();
+        indicate();
         if(blue){
             eye.phase(1,0xff158cff);
             updateBlueSettings(blueModel,blueConfigured);
@@ -1588,99 +2020,251 @@ public final class Phone extends Activity {
             }
             return;
         }
+        if(next.id.isEmpty()){draft.setEnabled(true);send.setEnabled(true);stone.symbol(send,"发送");notice("",false);return;}
         if(next.before>=0){
             notice("正在查阅历史 · 返回最新页后可继续",false);send.setEnabled(false);draft.setEnabled(false);return;
         }
-        notice(pending!=null?"等待你审核工具请求":next.status,next.checked&&!next.locked);
+        notice(pending!=null?"等待你审核工具请求":next.status,state.uncertain()&&!next.locked);
         draft.setEnabled(true);
         if(!syncNote.isEmpty()){notice(syncNote,true);syncNote="";}
         if(!state.change.isEmpty()){
             stone.symbol(send,"核对");send.setEnabled(true);draft.setEnabled(false);
             notice("修改回执未知，请核实电脑后解除只读。",true);return;
         }
-        boolean allowed=state.creating.isEmpty()&&!next.locked&&(!state.uncertain()||next.id.equals(state.pendingSid));
+        boolean allowed=state.creating.isEmpty()&&!next.locked&&!state.uncertain();
         allowed=allowed||next.running;
         send.setEnabled(allowed);send.setAlpha(allowed?1f:.65f);
 
-        stone.symbol(send,next.running?"停止":next.checked&&!next.locked?"接续":"发送");
+        stone.symbol(send,next.running?"停止":"发送");
         after(Follow.pollDelay(channel,next,false));
     }
-    private void historyPage(boolean back){
-        if(job||page==null||blue&&busyLocal())return;
-        if(back&&page.first<=0||!back&&windows.isEmpty())return;
-        final Host.Snapshot prior=page;
-        final long target=back?prior.first:windows.peek();
+    private final Runnable showSpinner=()->{
+        if(spinner!=null&&active&&(paging||posting||!blue&&(job||disconnected&&!stoppedRetries)))
+            spinner.setVisibility(View.VISIBLE);
+    };
+    private void indicate(){
+        main.removeCallbacks(showSpinner);
+        if(spinner==null)return;
+        if(active&&(paging||posting||!blue&&(job||disconnected&&!stoppedRetries)))main.postDelayed(showSpinner,240);
+        else spinner.setVisibility(View.GONE);
+    }
+    private void installViewport(){
+        FrameLayout pane=new FrameLayout(this);
+        pane.addView(history,FULL,FULL);
         if(blue){
-            final int stamp=generation;job=true;
-            BLUE_IO.execute(()->{
-                try{
-                    HistorySource.Local source=new HistorySource.Local(local);
-                    Host.Snapshot next=source.page(prior.id,limit,target,null);
-                    main.post(()->{
-                        if(!active||stamp!=generation)return;
-                        job=false;if(page!=prior)return;
-                        if(back)windows.push(blueEnd);else windows.pop();blueEnd=target;
-                        room(next);if(back)pinTail();else history.scrollTo(0,0);
-                    });
-                }catch(Exception e){main.post(()->{if(active&&stamp==generation){job=false;notice("历史未加载，请重试",true);}});}
-            });return;
+            history.setVerticalScrollBarEnabled(false);chat.setPadding(0,0,dp(12),0);
+            rail=new TurnRail(this,this::jump);
+            FrameLayout.LayoutParams p=new FrameLayout.LayoutParams(dp(29),FULL,Gravity.END);
+            p.setMarginEnd(-dp(6));pane.addView(rail,p);
         }
-        notice("正在读取…",false);
-        run(h->{
-            if(!prior.route.equals(h.state.route(h.state.sid)))throw new Host.Failure("设备已切换。");
-            return new HistorySource.Remote(h).page(prior.id,limit,target,null);
-        },v->{
-            if(page!=prior)return;
-            if(back)windows.push(historyWindow);else windows.pop();
-            historyWindow=target;
-            if(target>=0){disconnectStream();partial=null;}
-            room((Host.Snapshot)v);
-            if(back)pinTail();else history.post(()->{if(history!=null)history.scrollTo(0,0);});
-        },e->{
-            if(state==null||!state.paired()||e instanceof SSLException){fault(e);return;}
-            notice("历史未加载，请重试",true);
-            if(prior.before<0)after(3500);
+        spinner=new ProgressBar(this,null,android.R.attr.progressBarStyleSmall);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(MOSS));
+        spinner.setVisibility(View.GONE);spinner.setContentDescription("加载中");
+        FrameLayout.LayoutParams spot=new FrameLayout.LayoutParams(dp(20),dp(20),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        spot.bottomMargin=dp(4);pane.addView(spinner,spot);add(root,pane,FULL,0,1,0);
+        history.setOnScrollChangeListener((v,x,y,prevX,prevY)->{
+            updateRail();
+            if(!active||holding||page==null||y==prevY||!touched)return;
+            int threshold=Math.max(dp(180),v.getHeight()/2);
+            if(y<prevY&&y<threshold)turnPage(true);
+            if(y>prevY&&chat.getHeight()-v.getHeight()-y<threshold)turnPage(false);
         });
     }
+    private void updateRail(){
+        if(rail==null||page==null||history==null||chat==null)return;
+        long n=page.cursor;
+        int focus=(int)Math.max(0,pages.first(page));
+        int line=history.getScrollY()+dp(28);
+        for(Map.Entry<String,Bubble> row:cards.entrySet()){
+            String k=row.getKey();
+            if(k.length()<2||k.charAt(0)!='q')continue;
+            try{
+                int index=Integer.parseInt(k.substring(1));
+                n=Math.max(n,index+1L);
+                if(row.getValue().card.getTop()<=line)focus=Math.max(focus,index);
+            }catch(NumberFormatException ignored){}
+        }
+        if(pages.atTail(page,true)&&!history.canScrollVertically(1))focus=(int)n-1;
+        rail.position((int)n,focus);
+    }
+    private void jump(int target){
+        if(!active||!blue||page==null||target<0||target>page.cursor)return;
+        touched=true;history.removeCallbacks(toBottom);
+        Bubble row=cards.get("q"+target);
+        if(row!=null){history.scrollTo(0,row.card.getTop());return;}
+        if(target>=page.first){
+            pages.clear();redrawAt("q"+target);return;
+        }
+        loadWindow(true,target+1L,target);
+    }
+    private void turnPage(boolean earlier){
+        if(!active||paging||holding||page==null||!blue&&state==null)return;
+        if(earlier?!pages.more(page):pages.atTail(page,blue))return;
+        loadWindow(earlier,earlier?pages.first(page):pages.next(blue),-1);
+    }
+    private int localPageSize(){return blue||state==null||!state.summaryV1?limit:Pages.Budget.of(state).count();}
+    private void loadWindow(boolean earlier,long cursor,int target){
+        if(paging&&target<0)return;
+        warmEpoch++;final int op=++pageEpoch,stamp=generation,size=localPageSize();
+        final boolean localMode=blue;
+        final Host.Snapshot live=page;
+        final Host.State copy=localMode?null:state.reader();
+        paging=true;indicate();
+        (localMode?BLUE_IO:BACKFILL).execute(()->{
+            try{
+                HistorySource source=localMode?new HistorySource.Local(local):new HistorySource.Remote(new Host(copy,ignored->{}));
+                Host.Snapshot incoming=earlier||!localMode?source.earlier(live,size,cursor):((HistorySource.Local)source).forward(live,(int)cursor);
+                main.post(()->{
+                    if(op!=pageEpoch)return;
+                    paging=false;indicate();
+                    if(!active||stamp!=generation||page==null||!live.route.equals(page.route))return;
+                    if(target<0&&(earlier?cursor!=pages.first(page):pages.atTail(page,blue)||cursor!=pages.next(blue)))return;
+                    recoverPages=0;
+                    if(target>=0)pages.clear();
+                    if(incoming.first<0||earlier&&incoming.first>=cursor)return;
+                    if(earlier)pages.prepend(incoming,localMode);else pages.append(incoming,localMode);
+                    redrawAt(target<0?null:"q"+target);
+                });
+            }catch(IOException|RuntimeException failure){
+                main.post(()->{
+                    if(op!=pageEpoch)return;
+                    paging=false;indicate();
+                    if(!active||stamp!=generation||page==null||!live.route.equals(page.route))return;
+                    if(!localMode&&failure instanceof IOException&&!(failure instanceof Host.Failure)&&
+                       !(failure instanceof SSLException)&&recoverPages<Host.RECONNECT_LIMIT){
+                        int wait=700<<recoverPages++;
+                        main.postDelayed(()->{
+                            if(op==pageEpoch&&active&&stamp==generation&&page!=null&&!stoppedRetries)
+                                turnPage(earlier);
+                        },wait);
+                    }else{
+                        recoverPages=0;notice("未能加载这段记录，可继续滑动重试。",true);
+                    }
+                });
+            }
+        });
+    }
+    private void redrawAt(String key){
+        // Preserve a real visible view's baseline even if the other end was evicted.
+        final ScrollView scroller=history;
+        View marker=null;
+        for(int i=0;i<chat.getChildCount();i++){
+            View v=chat.getChildAt(i);
+            if(v.getBottom()>history.getScrollY()){marker=v;break;}
+        }
+        final View anchor=marker;
+        final int offset=marker==null?0:marker.getTop()-scroller.getScrollY();
+        holding=true;history.removeCallbacks(toBottom);
+        drawHistory();
+        scroller.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener(){
+            @Override public boolean onPreDraw(){
+                if(scroller.getViewTreeObserver().isAlive())scroller.getViewTreeObserver().removeOnPreDrawListener(this);
+                if(scroller!=history)return true;
+                Bubble target=key==null?null:cards.get(key);
+                if(target!=null)scroller.scrollTo(0,target.card.getTop());
+                else if(anchor!=null&&anchor.getParent()==chat)scroller.scrollTo(0,anchor.getTop()-offset);
+                holding=false;updateRail();
+                return true;
+            }
+        });
+        scroller.requestLayout();
+    }
+    // Entering remote mode never mutates the computer. Bind a new draft to
+    // a real session only on Send; wait for native model readback before upload.
+    private void startDraft(){
+        if(state==null||!state.paired()){addDevice();return;}
+        if(!identified){reconnectManually();return;}
+        if(state.uncertain()||!state.creating.isEmpty()||!state.change.isEmpty()){
+            notice("请先在历史中核对上次操作。",true);return;
+        }
+        if(draft.getText().toString().trim().isEmpty()&&picker.files(page.route).isEmpty())return;
+        if(draft.length()>32000){notice("消息请控制在 32000 字以内。",true);return;}
+        final Host.Snapshot pending=page;
+        final String owner=state.route("");
+        final int size=Pages.Budget.of(state).count();
+        posting=true;send.setEnabled(false);draft.setEnabled(false);indicate();
+        final Host.Snapshot[] created={null};
+        run(h->{
+            if(!owner.equals(h.state.route(""))||!h.newConversation(true))throw new Host.Failure("新建结果待核对。");
+            Host.Snapshot room=created[0]=h.read(h.state.sid,size);
+            if(!pending.model.isEmpty()&&(!pending.model.equals(room.model)||!pending.provider.equals(room.provider))){
+                RemoteModels.read(h).select(h,pending.provider,pending.model);
+                room=created[0]=h.read(h.state.sid,size);
+                if(!pending.model.equals(room.model)||!pending.provider.equals(room.provider))
+                    throw new Host.Failure("模型尚未生效，消息未发送。");
+            }
+            return room;
+        },v->{
+            bindDraft(pending,(Host.Snapshot)v);submit();
+        },e->{
+            posting=false;
+            if(created[0]!=null)bindDraft(pending,created[0]);
+            if(draft!=null)draft.setEnabled(true);
+            if(send!=null)send.setEnabled(true);
+            notice(e instanceof Host.Failure?e.getMessage():"会话未就绪，消息未发送。",true);
+        });
+    }
+    private void bindDraft(Host.Snapshot pending,Host.Snapshot next){
+        blankRemote=false;posting=false;picker.move(pending.route,next.route);
+        draftId=next.route;room(next);
+    }
     private void submit(){
-        if(job){notice("正在刷新，请稍后再发送。",false);return;}
-        if(page==null||page.locked||draft.getText().toString().trim().isEmpty())return;
+        if(job||posting||picker.busy()){notice("正在处理，请稍候。",false);return;}
+        if(blankRemote&&page!=null&&page.id.isEmpty()){startDraft();return;}
+        if(page==null||page.locked||!active||blue||changing||state.uncertain())return;
         final Host.Snapshot seen=page;
         final String input=draft.getText().toString();
-        Runnable post=()->{
-            if(job||page!=seen||!active||blue||changing)return;
-            unsent=input;pendingText=input;drawHistory();savedText="";draft.setText("");
-            send.setEnabled(false);draft.setEnabled(false);notice("正在提交…",false);
-            run(h->{h.submit(seen,input,seen.checked);return null;},v->{
-                unsent="";draft.setText("");draft.setEnabled(true);
-                notice("已提交，正在读取结果…",false);refresh();
+        final List<Parts.FilePart> files=picker.files(seen.route);
+        if(input.trim().isEmpty()&&files.isEmpty())return;
+        if(input.length()>32000){notice("消息请控制在 32000 字以内。",true);return;}
+        final int stamp=generation,op=++transfer;
+        warmEpoch++;submittedText=input;submittedRoute=seen.route;posting=true;indicate();unsent=input;pendingText=Parts.caption(input,files);drawHistory();
+        send.setEnabled(false);draft.setEnabled(false);
+        notice(files.isEmpty()?"正在发送…":"正在上传附件 · 取消",false);
+        if(!files.isEmpty()){
+            status.setMinimumHeight(dp(44));status.setOnClickListener(v->{
+                if(posting&&op==transfer){transfer++;notice("正在核对进度…",false);}
             });
-        };
-        if(!seen.checked){post.run();return;}
-        main.removeCallbacks(tick);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("已核实上一轮结果？")
-            .setMessage("请先核对原会话和实际执行结果。只发送当前新指令，避免重复之前的操作。")
-            .setNegativeButton("取消",null).setPositiveButton("确认接续",(d,n)->post.run()).create();
-        stone.dialog(dialog);panels.open(dialog,()->{if(!job)after(2500);});
+        }
+        run(h->{h.submit(seen,input,true,files,()->stamp==generation&&op==transfer);return null;},v->{
+            posting=false;picker.clear(seen.route);submittedText=submittedRoute=unsent=savedText="";draft.setText("");draft.setEnabled(true);
+            notice("",false);refresh();
+        },e->{
+            posting=false;
+            if(state!=null&&state.paired()&&!state.uncertain()){
+                unsent=pendingText="";drawHistory();draft.setEnabled(true);send.setEnabled(true);
+                if(e instanceof Host.Failure||op!=transfer){
+                    notice(op!=transfer?"已取消上传":e.getMessage(),op==transfer);after(10000);return;
+                }
+            }
+            fault(e);
+        });
     }
     // All mode transitions invalidate callbacks, including delayed polls and dialogs.
     private void resetSurface(){
         resetRetry();
         generation++;Nearby.cancelOpening();panels.clear();job=false;main.removeCallbacks(tick);disconnectStream();identified=false;
         changing=false;syncNote="";pendingText=unsent="";
-        historyWindow=-1;windows.clear();
+
     }
     private void leave(){
         if(!active||(!blue&&!changing))return;
-        if(blue&&busyLocal())return;
-        stopBlue();resetSurface();blue=false;blueRoom=blueRoomName=blueModel="";blueConfigured=false;windows.clear();
-        frame("loading");restore();
+        // Do not cancel a paid call just because the user switched the view.
+        exchange=null;stopping=false;
+        // The blank composer does not take the previous room's subscription.
+        // Its completion observer remains with the service until a real room opens.
+        resetSurface();blue=false;blueRoom=blueRoomName=blueModel="";blueConfigured=false;
+        blankRemote=true;blankRoute="draft#"+UUID.randomUUID();
+        if(state==null)state=new Host.State();
+        Host.Snapshot blank=new Host.Snapshot();blank.id="";blank.route=blankRoute;blank.title="";
+        room(blank);restore();
     }
     private void toggleBackend(){
-        if(!active||changing)return;
-        if(blue)return;
-        if(job&&!pendingText.isEmpty()){notice("正在提交，请稍候。",false);return;}
-        resetSurface();SERIAL.execute(Nearby::idle);blue=true;windows.clear();blueEnd=-1;openBlue(null);
+        if(!active||blue)return;
+        handoff();resetSurface();blue=true;blankRemote=false;
+        localDraft=localDraftId="";blueConfigured=false;
+        Host.Snapshot blank=new Host.Snapshot();blank.id="";blank.route="local#draft";blank.title="";
+        room(blank);openBlue(HistorySource.Local::create);
     }
     private void reviewUnknown(){
         if(job||state==null||state.change.isEmpty())return;
@@ -1700,7 +2284,7 @@ public final class Phone extends Activity {
         changing=true;
         if(!"blue".equals(view)&&!"list".equals(view)){frame("loading");eye.phase(.24f,0);}
         notice("",false);
-        final long through=blueEnd;
+        final long through=-1;
         BLUE_IO.execute(()->{
             try{
                 HistorySource.Local source=new HistorySource.Local(local);
@@ -1713,7 +2297,19 @@ public final class Phone extends Activity {
                 main.post(()->{
                     if(!active||stamp!=generation)return;
                     blueProvider=profile;blueModel=model;blueConfigured=configured;blueRoom=next.id;blueRoomName=next.title;
-                    changing=false;stopping=false;room(next);
+                    changing=false;stopping=false;exchange=inFlight.get(next.id);
+                    if(exchange!=null&&next.before<0&&!next.parts.isEmpty()){
+                        // The durable checkpoint is a recovery copy, not a second answer.
+                        Follow.Part last=next.parts.get(next.parts.size()-1);
+                        if(last.key.equals("b"+(next.cursor-1)))next.parts.remove(next.parts.size()-1);
+                        next.retry=next.status="";
+                    }
+                    room(next);
+                    if(exchange!=null){
+                        Follow.Part live=latestLocal.get(next.id);
+                        if(live!=null)updateTail(live);
+                        draft.setText("");draft.setEnabled(false);send.setEnabled(true);stone.symbol(send,"停止");
+                    }
                 });
             }catch(Exception e){storageFailed(stamp);}
         });
@@ -1732,7 +2328,7 @@ public final class Phone extends Activity {
         room(HistorySource.Local.project(id,name,count,end,turns));
     }
     private void updateBlueSettings(String model,boolean configured){
-        blueModel=model;blueConfigured=configured;
+        blueModel=model;blueConfigured=configured;setModelChip();
         if(blueComposer==null||blueSetup==null)return;
         if(draft!=null)draft.setHint("向 "+(blueProvider.modelName.isEmpty()?Blue.display(model):blueProvider.modelName)+" 提问");
         if(page!=null&&page.before>=0)return;
@@ -1776,7 +2372,7 @@ public final class Phone extends Activity {
                 if(remove)source.delete(target);else source.rename(target,value);
                 return ()->{
                     if(!remove)blueRoomName=value;
-                    else{windows.clear();blueEnd=-1;openBlue(null);}
+                    else{openBlue(null);}
                 };
             },reason->{if(remove)dialog.setMessage(reason);else title.setError(reason);});
         });
@@ -1808,31 +2404,36 @@ public final class Phone extends Activity {
     }
     private static String contents(EditText e){return e.getText().toString().trim();}
     private interface ModelEdit {void apply(ModelBook book)throws Host.Failure;}
-    private void blueSettings(){
+    private void blueSettings(){blueSettings(false);}
+    private void blueSettings(boolean quick){
         final int stamp=generation;final Dialog parent=panels.top();
         if(!editing(stamp))return;
         BLUE_IO.execute(()->{
             try{
                 ModelBook book=local.open().book.visible();
                 main.post(()->{
-                    if(editing(stamp)&&panels.current(parent))new Models(book,stamp).show();
+                    if(editing(stamp)&&panels.current(parent))new Models(book,stamp).show(quick);
                 });
             }catch(Exception e){main.post(()->{
                 if(editing(stamp))Toast.makeText(this,"模型设置读取失败",Toast.LENGTH_SHORT).show();
             });}
         });
     }
-    private void remoteSettings(boolean rename){
-        if(!active||blue||changing||state==null||state.sid.isEmpty()||!"room".equals(view))return;
+    private void remoteSettings(boolean rename){remoteSettings(rename,false);}
+    private void remoteSettings(boolean rename,boolean quick){
+        if(!active||blue||changing||state==null||!"room".equals(view))return;
+        if(!state.paired()){addDevice();return;}
+        final boolean blank=blankRemote;
+        if(!blank&&state.sid.isEmpty())return;
         Dialog parent=panels.top();int stamp=generation;String target=state.route(state.sid);
         SERIAL.execute(()->{
             try{
                 Host h=vault.open();
                 if(!target.equals(h.state.route(h.state.sid)))return;
-                RemoteModels remote=RemoteModels.read(h);
+                RemoteModels remote=blank?RemoteModels.draft(h):RemoteModels.read(h);
                 main.post(()->{
-                    if(active&&!blue&&generation==stamp&&panels.current(parent)&&state!=null&&target.equals(state.route(state.sid)))
-                        showRemote(remote,rename);
+                    if(active&&!blue&&generation==stamp&&blank==blankRemote&&panels.current(parent)&&state!=null&&target.equals(state.route(state.sid)))
+                        showRemote(remote,rename,quick||blank);
                 });
             }catch(Exception e){main.post(()->{
                 if(active&&generation==stamp&&panels.current(parent))
@@ -1840,9 +2441,10 @@ public final class Phone extends Activity {
             });}
         });
     }
-    private void showRemote(RemoteModels remote,boolean rename){
+    private void showRemote(RemoteModels remote,boolean rename){showRemote(remote,rename,false);}
+    private void showRemote(RemoteModels remote,boolean rename,boolean quick){
         Models models=new Models(remote.view,generation);models.remote=remote;
-        if(!rename){models.show();return;}
+        if(!rename){models.show(quick);return;}
         Sheet sheet=new Sheet();
         EditText title=apiField(sheet.body,"会话名称",remote.title,false);
         sheet.show(()->{
@@ -1911,7 +2513,9 @@ public final class Phone extends Activity {
             });
         }
         Models(ModelBook book,int stamp){this.stamp=stamp;this.view=book;}
-        void show(){
+        boolean quick;
+        void show(boolean pickerOnly){
+            quick=pickerOnly;
             draw();home.show(null,null);
         }
         void write(Sheet sheet,ModelEdit edit){
@@ -1929,13 +2533,13 @@ public final class Phone extends Activity {
         }
         void draw(){
             LinearLayout body=home.body;body.removeAllViews();home.failure.setVisibility(View.GONE);
-            if(remote!=null)add(body,text(remote.name,13,MOSS,false),FULL,AUTO,0,4);
+            if(!quick&&remote!=null)add(body,text(remote.name,13,MOSS,false),FULL,AUTO,0,4);
             for(ModelBook.Account a:view.providers.values()){
                 String pid=a.base.id;
                 LinearLayout line=stack(false);
                 TextView title=text(a.base.name,15,INK,true);title.setMaxLines(2);
                 add(line,title,0,AUTO,1,0);
-                if(remote==null){
+                if(!quick&&remote==null){
                 Button edit=editorAction(a.saved?"编辑":"设置 API Key",false,()->provider(a));
                 edit.setContentDescription("编辑提供商 "+pid);add(line,edit,AUTO,AUTO,0,0);
                 }else line.setMinimumHeight(dp(36));
@@ -1953,21 +2557,25 @@ public final class Phone extends Activity {
                     if(!detail.isEmpty())add(choose,text(detail,12,DIM,false),FULL,AUTO,0,1);
                     choose.setContentDescription("选择模型 "+m.id);
                     choose.setOnClickListener(v->{
-                        if(remote!=null){RemoteModels target=remote;commit(home,null,h->target.select(h,pid,m.id));}
+                        if(remote!=null&&remote.sid.isEmpty()){
+                            if(blankRemote&&page!=null&&page.id.isEmpty()&&state.route("").equals(remote.route)){
+                                page.provider=pid;page.model=m.id;setModelChip();panels.close(home.d);
+                            }
+                        }else if(remote!=null){RemoteModels target=remote;commit(home,null,h->target.select(h,pid,m.id));}
                         else if(a.saved)write(home,b->b.choose(pid,m.id));else provider(a);
                     });
                     add(row,choose,0,AUTO,1,0);
-                    if(remote==null){
+                    if(!quick&&remote==null){
                     Button more=editorAction("⋯",false,()->model(a,m));more.setTextSize(19);
                     more.setContentDescription("编辑模型 "+m.id);
                     add(row,more,dp(48),dp(48),0,0);
                     }
                     add(body,row,FULL,AUTO,0,0);
                 }
-                if(remote==null||remote.canAdd(pid))add(body,editorAction("添加模型",false,()->model(a,null)),AUTO,AUTO,0,0);
+                if(!quick&&(remote==null||remote.canAdd(pid)))add(body,editorAction("添加模型",false,()->model(a,null)),AUTO,AUTO,0,0);
                 View separator=new View(Phone.this);separator.setBackgroundColor(EDGE);add(body,separator,FULL,dp(1),0,0);
             }
-            if(remote==null||remote.revision>=0)add(body,editorAction("添加提供商",true,()->provider(null)),AUTO,AUTO,0,2);
+            if(!quick&&(remote==null||remote.revision>=0))add(body,editorAction("添加提供商",true,()->provider(null)),AUTO,AUTO,0,2);
         }
         void remove(Sheet sheet,String pid,String mid,String label){
             Button button=editorAction("删除",false,()->alert(new AlertDialog.Builder(Phone.this)
@@ -2100,18 +2708,35 @@ public final class Phone extends Activity {
     private void askBlue(){
         if(!active||!blue||job||!blueConfigured||changing||stopping||exchange!=null||draft==null||page==null||page.before>=0)return;
         String input=draft.getText().toString();
-        if(input.trim().isEmpty()||input.length()>32000){notice("请输入 1 至 32000 字。",true);return;}
+        if(picker.busy()){notice("正在读取附件…",false);return;}
+        final String key=draftRoute();final List<Parts.FilePart> files=picker.files(key);
+        if((input.trim().isEmpty()&&files.isEmpty())||input.length()>32000){notice("请输入消息或选择附件。",true);return;}
+        try{
+            int bytes=Parts.localBudget(blueProvider,blueModel,files);
+            if(bytes+input.getBytes(java.nio.charset.StandardCharsets.UTF_8).length+24>blueProvider.contextWindow-blueProvider.maxTokens)
+                throw new Host.Failure("输入超出当前上下文，请缩短附件或切换模型。");
+        }catch(Host.Failure problem){notice(problem.getMessage(),true);return;}
         final int stamp=generation;final String room=blueRoom;
-        BlueProvider provider=exchange=new Blue();
+        final String target=blueProvider.endpoint(),pid=blueProvider.id,model=blueModel;
+        final String caption=Parts.caption(input,files);
+        if(independentCalls.get()>=2){notice("请等待上一轮完成。",true);return;}
+        if(inFlight.containsKey(room))return;
+        viewer=new java.lang.ref.WeakReference<>(this);
+        BlueProvider provider=exchange=providerFactory.get();inFlight.put(room,provider);independentCalls.incrementAndGet();Continuity.local(this,true);
         draft.setText("");draft.setEnabled(false);send.setCompoundDrawables(null,null,null,null);stone.symbol(send,"停止");
-        page.parts.add(new Follow.Part("question"+page.parts.size(),true,input,""));drawHistory();
+        page.parts.add(new Follow.Part("q"+page.cursor,true,caption,""));drawHistory();updateRail();
         notice("正在等待 "+blueProvider.name+"…",false);
         BLUE_IO.execute(()->{
             try{
                 Blue.Config cfg=local.open();
-                if(!cfg.current.equals(room)||cfg.key.isEmpty())throw new java.io.IOException();
+                if(!cfg.current.equals(room)||cfg.key.isEmpty()||!model.equals(cfg.model)||
+                    !target.equals(cfg.provider.endpoint())||!pid.equals(cfg.provider.id))throw new java.io.IOException();
                 List<Blue.Turn> prior=local.read(cfg,cfg.rooms.getOrDefault(room,0));
-                Blue.Turn t=new Blue.Turn(input);int n=local.reserve(cfg,t);
+                Blue.Turn t=new Blue.Turn(caption);t.files=files;t.original=input;
+                if(!files.isEmpty())t.draftText=input;
+                int n=local.reserve(cfg,t);
+                LOCAL_CALL.execute(()->{
+                try{
                 long[] saved={SystemClock.elapsedRealtime()};
                 provider.chat(cfg,prior,t,r->{
                     if(SystemClock.elapsedRealtime()-saved[0]>3000){
@@ -2120,22 +2745,37 @@ public final class Phone extends Activity {
                     }
                     Follow.Part next=new Follow.Part("phone"+n,false,r.reply,r.summary);
                     main.post(()->{
-                        if(active&&stamp==generation&&provider==exchange){
-                            updateTail(next);notice(next.body.isEmpty()?"正在思考":"正在生成",false);
+                        if(inFlight.get(room)!=provider)return;
+                        latestLocal.put(room,next);
+                        Phone live=watching(room,provider);
+                        if(live!=null){
+                            live.updateTail(next);live.notice(next.body.isEmpty()?"正在思考":"正在生成",false);
                         }
                     });
                 });
                 local.checkpoint(cfg,n,t);
                 main.post(()->{
-                    if(!active||stamp!=generation)return;
-                    exchange=null;stopping=false;blueEnd=-1;windows.clear();
-                    if(!t.done||!fitsBlueWindow(t)){page=null;openBlue(null);return;}
-                    Follow.Part finalPart=new Follow.Part("phone"+n,false,t.reply,t.summary);
+                    inFlight.remove(room,provider);latestLocal.remove(room);
+                    Phone live=watching(room,provider);
+                    if(t.done){picker.clear(key);notices.complete(key,n,live!=null&&live.viewing(key));}
+                    if(live!=null&&live!=this){live.exchange=null;live.openBlue(null);return;}
+                    if(!active||stamp!=generation){
+                        if(active&&blue&&exchange==provider&&room.equals(blueRoom)){exchange=null;openBlue(null);}
+                        return;
+                    }
+                    exchange=null;stopping=false;
+                    if(!t.done||!fitsBlueWindow(t)){openBlue(null);return;}
+                    Follow.Part finalPart=new Follow.Part("b"+n,false,t.reply,"");
+                    if(!t.summary.isEmpty())finalPart.ref(n);
+                    transcript.settle(partial,finalPart);page.cursor=n+1;
                     blueRoomName=cfg.names.getOrDefault(room,"");page.title=blueRoomName;
-                    partial=null;page.parts.add(finalPart);drawHistory();draft.setEnabled(true);stone.symbol(send,"发送");
+                    partial=null;page.parts.add(finalPart);drawHistory();updateRail();draft.setEnabled(true);stone.symbol(send,"发送");
                     notice("",false);
                 });
-            }catch(Exception e){storageFailed(stamp);}
+                }catch(Exception e){main.post(()->{inFlight.remove(room,provider);latestLocal.remove(room);});storageFailed(stamp);}
+                finally{independentCalls.decrementAndGet();main.post(()->Continuity.local(getApplicationContext(),false));}
+                });
+            }catch(Exception e){independentCalls.decrementAndGet();main.post(()->{inFlight.remove(room,provider);Continuity.local(getApplicationContext(),false);});storageFailed(stamp);}
         });
     }
 }

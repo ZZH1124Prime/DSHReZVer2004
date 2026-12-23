@@ -133,6 +133,7 @@ final class Nearby extends Transport {
     // Only a foreground read may probe an otherwise silent connection. Mutating
     // requests always keep their original receipt deadline, even after a lost ping.
     static volatile boolean foreground;
+    static volatile java.util.function.BiConsumer<String,String> idleLoss;
     static boolean probeSafe(String route,JsonObject packet){
         switch(route){
             case "/api/session/state":case "/api/session/list":
@@ -168,7 +169,7 @@ final class Nearby extends Transport {
             long stamp=currentAttempt();
             SSLSocket tls=secure(endpoint,pin);
             watchOpening(tls,stamp);
-            p=new Peer(tls,pin,endpoint.startsWith("bt://"));
+            p=new Peer(tls,pin,endpoint.startsWith("bt://"));p.address=endpoint;
             try{
                 if(!p.connectBlocking(6,TimeUnit.SECONDS))throw new IOException("Channel closed");
                 connections.put(endpoint,p);
@@ -197,7 +198,7 @@ final class Nearby extends Transport {
     private static final class Request extends CompletableFuture<JsonObject> {
         final boolean sliced;
         StringBuilder page;
-        volatile int count;
+        volatile int count;int received;
         Request(boolean allowed){sliced=allowed;}
         void receive(JsonObject msg){
             if(msg.has("part")){
@@ -221,7 +222,8 @@ final class Nearby extends Transport {
         volatile Feed stream;
         final AtomicLong partial;
         boolean radio;
-        volatile boolean failed;
+        String address;
+        volatile boolean failed,closing;
         Peer(SSLSocket s,String pin,boolean radio){this(s,pin,new ReadDraft(new AtomicLong()));this.radio=radio;}
         private Peer(SSLSocket s,String pin,ReadDraft draft){
             super(URI.create("wss://"+NAME+PATH),draft,Collections.emptyMap(),6000);
@@ -231,11 +233,11 @@ final class Nearby extends Transport {
         public void onOpen(ServerHandshake response){}
         public void onClose(int code,String reason,boolean remote){fail();}
         public void onError(Exception e){fail();}
-        void shutdown(){try{carrier.close();}catch(IOException ignored){}fail();}
-        void fail(){
-            failed=true;
+        void shutdown(){closing=true;try{carrier.close();}catch(IOException ignored){}fail();}
+        synchronized void fail(){
+            if(failed)return;failed=true;
             for(CompletableFuture<JsonObject> pending:requests.values())pending.completeExceptionally(new IOException("Link closed"));
-            Feed f=stream;if(f!=null)f.lost();
+            Feed f=stream;if(f!=null)f.lost();else if(!closing){java.util.function.BiConsumer<String,String> report=idleLoss;if(report!=null)report.accept(address,pin);}
         }
         volatile long pongs;
         @Override public void onWebsocketPong(org.java_websocket.WebSocket s,org.java_websocket.framing.Framedata frame){
@@ -286,7 +288,7 @@ final class Nearby extends Transport {
             try{
                 JsonObject msg=JsonParser.parseString(raw).getAsJsonObject();String id=text(msg,"id");
                 Request r=requests.get(id);
-                if(r!=null){r.receive(msg);return;}
+                if(r!=null){r.received+=Pages.Budget.utf8(raw);r.receive(msg);return;}
                 Feed f=stream;
                 if(f!=null&&f.id.equals(id)&&!f.closed){
                     if(msg.has("item"))f.receive.accept(msg.getAsJsonObject("item"));
@@ -302,10 +304,10 @@ final class Nearby extends Transport {
                 long sent=System.nanoTime();
                 send(obj("v",1,"id",id,"kind","post","cookie",cookie,"route",route,"body",packet).toString());
                 JsonObject m=await(r,probeSafe(route,packet),page||"/api/session/list".equals(route),sent);
-                if(m==null)return new Reply(200,JsonParser.parseString(r.page.toString()).getAsJsonObject(),"");
+                if(m==null)return new Reply(200,JsonParser.parseString(r.page.toString()).getAsJsonObject(),"",r.received);
                 String issued=text(m,"issued");
                 if(!issued.isEmpty())issued=remoteCookie(Collections.singletonMap("Set-Cookie",Collections.singletonList(issued)));
-                return new Reply(m.get("status").getAsInt(),child(m,"body"),issued);
+                return new Reply(m.get("status").getAsInt(),child(m,"body"),issued,r.received);
             }catch(TimeoutException e){shutdown();throw new SocketTimeoutException();}
             catch(ExecutionException|InterruptedException|RuntimeException e){shutdown();throw new IOException("No receipt");}
             finally{requests.remove(id);}

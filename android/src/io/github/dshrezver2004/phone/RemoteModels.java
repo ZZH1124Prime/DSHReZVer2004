@@ -22,7 +22,7 @@ final class RemoteModels {
         route=s.route(s.sid);sid=s.sid;title=text(raw,"title");
         name=s.hostName.isEmpty()?s.endpoint:s.hostName;
         seq=number(raw,"seq");revision=number(raw,"revision");selected=text(raw,"selected");
-        if(seq<0||sid.isEmpty()||!sid.equals(text(raw,"sid")))throw new Failure("会话已变化。");
+        if(seq<0||sid.isEmpty()&&!flag(raw,"draft",true)||!sid.equals(text(raw,"sid")))throw new Failure("会话已变化。");
         for(JsonElement el:raw.getAsJsonArray("providers")){
             JsonObject row=el.getAsJsonObject();
             Blue.Provider p=new Blue.Provider();
@@ -40,6 +40,12 @@ final class RemoteModels {
         }
     }
     boolean canAdd(String pid){return versions.containsKey(pid)&&versions.get(pid)>=0;}
+    static RemoteModels draft(Host h)throws IOException{
+        State view=h.state.reader();view.sid="";
+        JsonObject result=h.rpc("rez/mode",obj("action","draft-models"));
+        result.addProperty("draft",true);result.addProperty("seq",0);
+        return new RemoteModels(view,result);
+    }
     static RemoteModels read(Host h)throws IOException{
         State s=h.state;
         if(!s.paired()||s.sid.isEmpty())throw new Failure("请先打开电脑会话。");

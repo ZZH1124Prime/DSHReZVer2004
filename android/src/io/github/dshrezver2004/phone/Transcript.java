@@ -13,26 +13,27 @@ final class Transcript {
         List<Follow.Part> out=new ArrayList<>();
         for(int i=0;i<items.size();i++){
             Follow.Part p=items.get(i);
-            if(!p.user&&!p.receipt&&p.body.isEmpty()&&!p.thought.isEmpty()){
+            if(!p.user&&!p.receipt&&p.body.isEmpty()&&p.hasNote()){
                 StringBuilder note=new StringBuilder(p.thought);
                 String answer="";
+                List<Long> refs=new ArrayList<>(p.notes);int size=p.noteSize;Follow.Part tail=p;
                 while(i+1<items.size()){
                     Follow.Part next=items.get(i+1);
                     if(next.user||next.receipt)break;
-                    i++;
+                    i++;refs.addAll(next.notes);size+=next.noteSize;tail=next;
                     if(!next.thought.isEmpty())note.append("\n").append(next.thought);
                     if(!next.body.isEmpty()){answer=next.body;break;}
                 }
-                p=new Follow.Part(p.key,false,answer,note.toString());
+                p=new Follow.Part(p.key,false,answer,note.toString());p.notes.addAll(refs);p.noteSize=size;p.seq=tail.seq;p.units=tail.units;
             }
             out.add(p);
         }
         return out;
     }
     private final Set<String> expanded=new LinkedHashSet<>();
-    boolean visible(Follow.Part p){return !p.thought.isEmpty()&&expanded.contains(p.key);}
+    boolean visible(Follow.Part p){return p.hasNote()&&expanded.contains(p.key);}
     boolean toggle(Follow.Part p){
-        if(p.thought.isEmpty())return false;
+        if(!p.hasNote())return false;
         if(!expanded.remove(p.key)){
             expanded.add(p.key);
             if(expanded.size()>256)expanded.remove(expanded.iterator().next());
@@ -40,7 +41,7 @@ final class Transcript {
         return visible(p);
     }
     void settle(Follow.Part from,Follow.Part to){
-        if(from!=null&&to!=null&&!to.user&&expanded.remove(from.key)&&!to.thought.isEmpty())expanded.add(to.key);
+        if(from!=null&&to!=null&&!to.user&&expanded.remove(from.key)&&to.hasNote())expanded.add(to.key);
     }
     void clear(){expanded.clear();}
 }

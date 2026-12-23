@@ -13,7 +13,7 @@ final class BlueSmoke {
     static String event;
     static boolean messages;
     static final String fake="phone-only-fixture";
-    static final class Model extends HttpsURLConnection {
+    static class Model extends HttpsURLConnection {
         final ByteArrayOutputStream out=new ByteArrayOutputStream();
         Model(URL url){super(url);calls++;}
         public void disconnect(){}
@@ -172,12 +172,49 @@ final class BlueSmoke {
         store.reserve(cfg,t);
         BlueStore cold=new BlueStore(memory);Blue.Config restored=cold.open();int left=restored.rooms.get(restored.current);
         check(left==321);int pages=0;
+        check(cold.read(restored,50,System.nanoTime()-1).size()==2);
+        check(cold.read(restored,50).size()==12);
+        System.out.println("PASS slow local display budget retains two full turns, independent model context unchanged");
         while(left>0){
             List<Blue.Turn> page=cold.read(restored,left);check(page.size()>0&&page.size()<=12);
-            if(pages==0)check(page.get(0).reply.equals(t.reply));pages++;left-=page.size();
+            if(pages==0)check(page.size()>=2&&page.get(page.size()-1).reply.equals(t.reply));pages++;left-=page.size();
         }
         restored.newRoom();check(!restored.current.equals(cfg.current)&&!restored.rooms.containsKey(restored.current));
         restored.current=cfg.current;cold.delete(restored,restored.current);check(cold.open().rooms.isEmpty()&&disk.size()==1);
         System.out.println("PASS 321 phone turns, "+pages+" bounded pages, cold recovery, separate new room (JVM storage fixture)");
+        images();
+    }
+    static void images()throws Exception{
+        String png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        List<Parts.FilePart> parts=Arrays.asList(new Parts.FilePart("图.png",Base64.getDecoder().decode(png)),
+            new Parts.FilePart("批注.md","待办事项".getBytes("UTF-8")));
+        for(boolean anth:new boolean[]{false,true}){
+            Blue.Config cfg=new Blue.Config();cfg.key=fake;
+            if(anth){cfg.provider.protocol=Blue.ANTHROPIC;cfg.provider.baseUrl=Blue.MESSAGES;}
+            Blue api=new Blue(u->new Model(u){
+                public int getResponseCode()throws IOException{
+                    String packet=out.toString("UTF-8");
+                    check(!packet.contains(fake)&&!packet.contains("content://"));
+                    JsonArray c=JsonParser.parseString(packet).getAsJsonObject().getAsJsonArray("messages").get(0).getAsJsonObject().getAsJsonArray("content");
+                    JsonObject b=c.get(0).getAsJsonObject();
+                    check(anth?png.equals(Host.text(Host.child(b,"source"),"data")):
+                        ("data:image/png;base64,"+png).equals(Host.text(Host.child(b,"image_url"),"url")));
+                    check("批注.md\n待办事项".equals(Host.text(c.get(1).getAsJsonObject(),"text"))&&c.size()==3);
+                    return 200;
+                }
+            });
+            event=anth?"data: "+Host.obj("type","content_block_delta","delta",Host.obj("type","text_delta","text","完成"))+"\n\n"+
+                "data: "+Host.obj("type","message_delta","delta",Host.obj("stop_reason","end_turn"))+"\n\n"+
+                "data: "+Host.obj("type","message_stop")+"\n\n":part("content","完成")+done;
+            Blue.Turn t=new Blue.Turn("图片说明");t.files=parts;t.original=t.question;
+            int before=calls;
+            api.chat(cfg,Collections.emptyList(),t,r->{});
+            check(t.done&&calls==before+1&&t.reply.equals("完成")&&!new Gson().toJson(t).contains(png));
+            cfg.model="deepseek-v4-pro";api.chat(cfg,Collections.emptyList(),t,r->{});check(calls==before+1);
+        }
+        for(String bad:new String[]{"../x.txt","不支持.png","bad.txt"})try{
+            new Parts.FilePart(bad,new byte[]{0,-1});throw new AssertionError();
+        }catch(Host.Failure expected){}
+        System.out.println("PASS local PNG + Unicode UTF8 content, both protocols once, unsupported model zero extra calls");
     }
 }
