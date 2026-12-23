@@ -5,7 +5,9 @@ classes="$(mktemp -d "$out/test.XXXXXX")"
 trap 'rm -rf -- "$classes"' EXIT
 javac --release 8 -encoding UTF-8 -cp "$classpath" -d "$classes" "$src/Host.java" "$src/Follow.java" "$src/Transcript.java" "$src/Takeover.java" "$src"/{Transport,Nearby,ConnectionInfo,Duplex,RelaySocket,EyeActions,Blue,BlueStore,ModelBook,RemoteModels,HistorySource,Segments,PortableConfig,DeviceSpace,MenuStack}.java android/tests/{Smoke,LinkCheck,BlueSmoke,SpaceSmoke,FleetCheck,BackupCheck,NavigationCheck}.java
 if [[ "${1:-}" == --multi ]];then
-    QA_MULTI=1 timeout 480 /usr/bin/python3 -I -u android/tests/controlled.py
+    limit=480
+    if [[ -n "${QA_PACE:-}" ]];then limit=7950;fi
+    QA_MULTI=1 timeout "$limit" /usr/bin/python3 -I -u android/tests/controlled.py
     exit 0
 fi
 if [[ "${1:-}" == --recovery ]];then

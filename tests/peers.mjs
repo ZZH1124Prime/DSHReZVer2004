@@ -76,7 +76,11 @@ function measure(label){
   const status=fs.readFileSync(proc+'/status','utf8')
   const pss=+fs.readFileSync(proc+'/smaps_rollup','utf8').match(/Pss:\s+(\d+)/)[1]
   const rss=+status.match(/VmRSS:\s+(\d+)/)[1]
-  console.log('MEASURE',label,JSON.stringify({ms:Date.now()-started,open:open.size,fd:fs.readdirSync(proc+'/fd').length,threads:+status.match(/Threads:\s+(\d+)/)[1],rss,pss}))
+  const ticks=fs.readFileSync(proc+'/stat','utf8').split(') ')[1].split(' ')
+  const cpuMs=Math.round((+ticks[11]+ +ticks[12])*1000/+process.env.QA_TICKS)
+  const queue=fs.existsSync(process.env.QA_QUEUE)?JSON.parse(fs.readFileSync(process.env.QA_QUEUE,'utf8')):{}
+  const buffered=Array.from(open).reduce((n,s)=>n+s.bufferedAmount,0)
+  console.log('MEASURE',label,JSON.stringify({cpuMs,buffered,...queue,ms:Date.now()-started,open:open.size,fd:fs.readdirSync(proc+'/fd').length,threads:+status.match(/Threads:\s+(\d+)/)[1],rss,pss}))
 }
 try{
   measure('before')

@@ -28,8 +28,30 @@ function external(exe,args) {
   child.on('error',()=>{if(win)win.setTitle(name+' · 无法启动所选程序')})
   child.unref()
 }
+// Only desktop-created GTK panels share this private lifetime pipe.
+// A standalone CLI, the Host and independently opened windows never join it.
+const panels=new Map()
 function panel(action){
-  if(action==='direct'||action==='phone'||action==='cli')external(path.join(root,'panel'),['--'+action])
+  if(quitting||!['direct','phone','cli'].includes(action))return
+  const prior=panels.get(action)
+  if(prior&&prior.stdio[3].writable){
+    prior.stdio[3].write('P')
+    return
+  }
+  const child=spawn(path.join(root,'panel'),['--'+action,'--desktop-owned'],
+                    {stdio:['ignore','ignore','ignore','pipe']})
+  panels.set(action,child)
+  const forget=()=>{if(panels.get(action)===child)panels.delete(action)}
+  child.once('exit',forget)
+  child.on('error',()=>{forget();if(alive())win.setTitle(name+' · 无法启动所选程序')})
+  child.stdio[3]?.on('error',()=>{}).resume()
+}
+function closePanels(){
+  for(const child of panels.values()){
+    child.stdio[3]?.destroy()
+    if(child.exitCode===null&&child.signalCode===null)child.kill()
+  }
+  panels.clear()
 }
 function consoleWindow(){external('x-terminal-emulator',['-e',path.join(root,id),'shell'])}
 // Only the first presentation and explicit user actions may take focus.
@@ -44,7 +66,7 @@ function restore(){
  win.focus()
 }
 function quit(){
- quitting=true
+ quitting=true;closePanels()
  if(tray){tray.destroy();tray=null}
  win?.destroy()
  app.quit()
@@ -204,7 +226,7 @@ function main(){
   }catch{}finally{watching=false}
  },5000)
 }
-app.on('before-quit',()=>{quitting=true})
+app.on('before-quit',()=>{quitting=true;closePanels()})
 if(process.argv.slice(2).includes('--gpu-check')){
  setTimeout(()=>app.exit(2),20000)
  app.whenReady().then(()=>graphics.check(app,BrowserWindow)).catch(()=>app.exit(1))

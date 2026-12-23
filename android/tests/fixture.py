@@ -18,6 +18,7 @@ def render(mode):
     env={k:v for k,v in os.environ.items() if k in ('DISPLAY','WAYLAND_DISPLAY')}
     env.update(HOME=str(home),XDG_RUNTIME_DIR=str(home/'run'),PATH='/usr/bin:/bin',LANG='zh_CN.UTF-8',
                XDG_CONFIG_HOME=str(home/'isolated'),XAUTHORITY=os.environ.get('XAUTHORITY',str(Path.home()/'.Xauthority')))
+    if mode=='mobile-close':env['REZ_PANEL_RUNTIME']=str(td/'panel')
     args=[str(release/'electron/electron'),str(root/'tests/authorization/lifecycle.cjs'),str(release),str(home),str(port),mode]
     with subprocess.Popen(args,env=env,cwd=home,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True) as desktop:
         try:
@@ -36,6 +37,14 @@ def render(mode):
                 lines=desktop.stdout.read()
                 assert exitcode==0, [s for s in lines.splitlines() if s.startswith('TEST ')]
                 assert ('TEST PASS closed shell with original Host' if mode=='mobile-close' else 'TEST PASS reopened with original Host') in lines
+                if mode=='mobile-close':
+                    pids=json.loads((home/'qa-panels.json').read_text())
+                    assert len(set(pids))==3
+                    for _ in range(60):
+                        if all(not Path('/proc',str(pid)).exists() for pid in pids):break
+                        time.sleep(.05)
+                    else:raise AssertionError('panel survived tray exit')
+                    print('PASS 6 tray actions, 3 real GTK panels reused, alive across hide/restore and all gone on quit')
                 if mode=='mobile-reopen':
                     assert 'TEST PASS renderer crash' in lines
                     print('PASS renderer crash, verified local CLI handoff without launching a terminal, authenticated retry')
@@ -234,6 +243,13 @@ try:
         if line.strip()=='CLOSE-SHELL':
             assert os.getenv('QA_LIFETIME')=='1'
             original=owner.rpc('rez/mode',dict(action='permissions'))
+            # Drain any in-flight fixture turn before comparing the idle interval.
+            # In particular the final assistant chunk can trail the last ACK.
+            for _ in range(120):
+                turns=[e['type'] for e in events(all_pages=True) if e['type'] in ('turn/start','turn/end')]
+                if turns and turns[-1]=='turn/end':break
+                time.sleep(.1)
+            else:raise AssertionError('fixture did not become idle before testing tray exit')
             previous=owner.rpc('state',dict(sessionId=sid))['cursor']
             # Run the packaged GTK window twice over a private Broadway socket.
             # Inject only the test port, ownership and isolated service metadata.
@@ -246,8 +262,8 @@ try:
                 for _ in range(2):
                     subprocess.run(['dbus-run-session','--','/usr/bin/python3','-I',root/'tests/debian/live-panel.py',release,str(port)],
                       input=owner.cookie.encode(),timeout=7,env=sandbox,**quiet)
+                render('mobile-close')
             finally:display.terminate();display.wait(timeout=4)
-            render('mobile-close')
             cursor=owner.rpc('state',dict(sessionId=sid))['cursor']
             records=owner.rpc('page',dict(address=dict(kind='session',sessionId=sid),maxMessages=80))['records']
             changed=[r['event']['type'] for r in records if r['type']=='event' and r['event']['seq']>previous]

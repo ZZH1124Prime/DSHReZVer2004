@@ -36,6 +36,9 @@ with tempfile.TemporaryDirectory(prefix='rez-android-') as tmp:
     work.mkdir()
     env=dict(HOME=tmp,DSHREZ_DESKTOP_SELECTION=str(td/'test-desktop/.local/state/dshrezver2004/desktop/selected-session.v1'),DSH_HOME=str(td/'home'),PATH=str(release/'bin')+':/usr/bin:/bin',LANG='zh_CN.UTF-8',
              DSH_PERMISSION_MODE='read-only',DSH_TELEMETRY_DISABLED='1',DSH_TELEMETRY_MODE='DISABLED',QA_LOG=str(td/'egress'),**plan['env'])
+    if os.getenv('QA_MULTI'):
+        env.update(QA_ADMISSION=str(release/'plugins/private-entry/admission.mjs'),
+                   QA_QUEUE=str(td/'queue.json'),QA_TICKS=str(os.sysconf('SC_CLK_TCK')))
     if os.getenv('QA_STRESS'):env['QA_STRESS']='1'
     if os.getenv('QA_DETAIL'):
         env['QA_DETAIL']=str(td/'sample.json')
@@ -103,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='rez-android-') as tmp:
             assert owner.rpc('rez/mode',dict(action='set-password',password=secret))['done']
             before=events()
             subprocess.run([release/'bin/node',root/'tests/peers.mjs',release/'plugins/private-entry/nearby.mjs',origin,str(port),str(proc.pid)],
-                cwd=tmp,env=dict(env,QA_CYCLES=os.getenv('QA_CYCLES',''),QA_PACE=os.getenv('QA_PACE','')),input=secret,text=True,check=True,timeout=3600)
+                cwd=tmp,env=dict(env,QA_CYCLES=os.getenv('QA_CYCLES',''),QA_PACE=os.getenv('QA_PACE','')),input=secret,text=True,check=True,timeout=7850 if os.getenv("QA_PACE") else 3600)
             assert [e for e in events() if e['type']=='user/message']==[e for e in before if e['type']=='user/message']
         else:exec((root/('android/tests/fleet.py' if os.getenv('QA_FLEET')=='peer' else 'tests/long.py' if os.getenv('QA_STRESS') else 'android/tests/nearby.py' if os.getenv('QA_NEARBY') else 'android/tests/fixture.py')).read_text())
         assert not (td/'egress').exists()

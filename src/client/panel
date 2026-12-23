@@ -106,11 +106,24 @@ def console(window):
     return terminal
 
 class Manager(Gtk.Application):
-    def __init__(self,mode='phone'):
-        super().__init__(application_id='io.github.dshrezver2004.'+mode.title(),flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+    def __init__(self,mode='phone',managed=False):
+        flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+        if managed:flags|=Gio.ApplicationFlags.NON_UNIQUE
+        super().__init__(application_id='io.github.dshrezver2004.'+mode.title(),flags=flags)
         self.mode=mode
         self.panel=None;self.busy=False;self.revision=0;self.reading=False;self.current={};self.nics=None;self.items=None;self.syncing=False
         self.details={};self.switch={};self.dirty=False;self.content_height=None
+    def control(self,fd,flags):
+        # EOF covers a crashed desktop as well as a normal tray exit.
+        try:
+            if flags&GLib.IO_IN and os.read(fd,256) and self.panel:
+                self.panel.present()
+                os.write(fd,b'P')
+                return True
+        except OSError:pass
+        if self.panel:self.panel.destroy()
+        self.quit()
+        return False
     def do_command_line(self,command):
         self.startup_error='--startup-error' in command.get_arguments()
         self.activate()
@@ -397,4 +410,9 @@ class Manager(Gtk.Application):
         background(lambda:api.command('password',entered=value),done)
 if __name__=='__main__':
     mode='cli' if '--cli' in sys.argv else 'direct' if '--direct' in sys.argv else 'phone'
-    raise SystemExit(Manager(mode).run([TITLE,*sys.argv[1:]]))
+    managed='--desktop-owned' in sys.argv
+    manager=Manager(mode,managed)
+    if managed:
+        os.set_inheritable(3,False)
+        GLib.io_add_watch(3,GLib.PRIORITY_DEFAULT,GLib.IO_IN|GLib.IO_HUP|GLib.IO_ERR|GLib.IO_NVAL,manager.control)
+    raise SystemExit(manager.run([TITLE]+[arg for arg in sys.argv[1:] if arg!='--desktop-owned']))

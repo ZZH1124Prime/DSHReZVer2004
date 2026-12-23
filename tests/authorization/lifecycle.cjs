@@ -38,12 +38,26 @@ function Hidden(options){
  return win
 }
 let terminalCalls=0
-const panelCalls=[]
-const cp={spawn(command,args){
- if(mode==='shortcuts'){
-   assert.equal(command,path.join(root,'panel'));assert.equal(args.length,1)
+const panelCalls=[],ownedChildren=[]
+const cp={spawn(command,args,opts){
+ if(mode==='mobile-close'||mode==='shortcuts'){
+   assert.equal(command,path.join(root,'panel'))
+   assert.equal(args[1],'--desktop-owned')
+   assert.equal(opts.stdio[3],'pipe')
+   if(mode==='mobile-close'){
+     const runtime=process.env.REZ_PANEL_RUNTIME
+     assert(runtime)
+     const env={PATH:'/usr/bin:/bin',LANG:'zh_CN.UTF-8',HOME:runtime,XDG_RUNTIME_DIR:runtime,
+       GDK_BACKEND:'broadway',BROADWAY_DISPLAY:':106',DBUS_SESSION_BUS_ADDRESS:'unix:path='+runtime+'/unused'}
+     const child=require('node:child_process').spawn(command,args,{...opts,env})
+     child.stdio[3].on('data',()=>{child.presented=true})
+     ownedChildren.push(child)
+     return child
+   }
    panelCalls.push(args[0])
-   return Object.assign(new EventEmitter(),{unref(){}})
+   const pipe=new (require('node:stream').PassThrough)()
+   pipe.on('data',d=>{assert.equal(String(d),'P');panelCalls.push(args[0])})
+   return Object.assign(new EventEmitter(),{stdio:[null,null,null,pipe]})
  }
  assert.equal(mode,'mobile-reopen')
  assert.equal(command,'x-terminal-emulator')
@@ -150,9 +164,15 @@ app.whenReady().then(async()=>{
    await until(()=>fs.existsSync(current)&&fs.statSync(current).size>0)
    const sid=await win.webContents.executeJavaScript("JSON.parse(localStorage.getItem('dsh.sessions.current')).sessionId")
    assert.equal(fs.readFileSync(current,'utf8'),sid)
+   for(const label of ['模型直连','手机连接','打开 CLI']){action(label);action(label)}
+   await until(()=>ownedChildren.length===3&&ownedChildren.every(c=>c.presented&&c.exitCode===null))
+   const pids=ownedChildren.map(c=>c.pid)
+   assert.equal(new Set(pids).size,3)
+   fs.writeFileSync(path.join(tmp,'qa-panels.json'),JSON.stringify(pids))
    win.close();await until(()=>!visible)
    assert(!win.isDestroyed());action('显示界面');await until(()=>visible)
    win.close();await until(()=>!visible)
+   assert(ownedChildren.every(c=>c.exitCode===null&&c.signalCode===null))
    action('退出');assert(destroyed&&win.isDestroyed())
    console.log('TEST PASS closed shell with original Host')
    return

@@ -2,6 +2,24 @@
 import '../../tests/loopback.mjs'
 import http from 'node:http'
 import {writeFileSync,renameSync} from 'node:fs'
+// Read-only telemetry for the isolated admission queue, never loaded by the package.
+if(process.env.QA_ADMISSION){
+ const {Admission}=await import(process.env.QA_ADMISSION)
+ const take=Admission.prototype.take,path=process.env.QA_QUEUE
+ let gate,peakWaiting=0,peakRunning=0
+ Admission.prototype.take=function(...args){
+  const ticket=take.apply(this,args)
+  gate=this
+  const u=this.usage
+  peakWaiting=Math.max(peakWaiting,u.waiting);peakRunning=Math.max(peakRunning,u.running)
+  return ticket
+ }
+ setInterval(()=>{
+  if(!gate)return
+  writeFileSync(path+'.tmp',JSON.stringify({...gate.usage,peakWaiting,peakRunning}))
+  renameSync(path+'.tmp',path)
+ },1000).unref()
+}
 if(process.env.QA_DETAIL){
  const path=process.env.QA_DETAIL
  setInterval(()=>{
