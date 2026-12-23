@@ -31,6 +31,29 @@ final class Nearby extends Transport {
         try{socket.connect(new InetSocketAddress(InetAddress.getByName(address),PORT),6000);return socket;}
         catch(IOException e){socket.close();throw e;}
     };
+    // Cancellation cannot wait on guard: a dial may own that monitor until
+    // RFCOMM, TLS or WebSocket negotiation finishes. Close only captured handles.
+    private static final AtomicLong epoch=new AtomicLong();
+    private static final ConcurrentMap<Closeable,Long> opening=new ConcurrentHashMap<>();
+    private static final ExecutorService aborter=Executors.newSingleThreadExecutor(r->{
+        Thread t=new Thread(r,"close-dial");t.setDaemon(true);return t;
+    });
+    static long currentAttempt(){return epoch.get();}
+    static void watchOpening(Closeable socket,long stamp)throws IOException{
+        opening.put(socket,stamp);
+        if(stamp!=epoch.get()){
+            opening.remove(socket);socket.close();throw new InterruptedIOException();
+        }
+    }
+    static void endOpening(Closeable socket){opening.remove(socket);}
+    static void cancelOpening(){
+        long now=epoch.incrementAndGet();
+        opening.forEach((socket,stamp)->{
+            if(stamp<now&&opening.remove(socket,stamp))aborter.execute(()->{
+                try{socket.close();}catch(IOException ignored){}
+            });
+        });
+    }
     static boolean local(String value){return value.startsWith("lan://")||value.startsWith("bt://")||value.startsWith("relay://");}
     static boolean validRelay(String origin){
         return origin.length()<=261&&origin.matches("https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}");
@@ -83,7 +106,9 @@ final class Nearby extends Transport {
     private static SSLSocket secure(String address,String pin)throws IOException{
         String value=endpoint(address);
         if(value.startsWith("relay://")&&!pin.matches("[a-f0-9]{64}"))throw new Failure("请先核对电脑指纹。");
+        long stamp=currentAttempt();
         Socket carrier=value.startsWith("relay://")?relay.dial(value.substring(8),pin):value.startsWith("bt://")?bluetooth.dial(value.substring(5)):lan.dial(value.substring(6));
+        watchOpening(carrier,stamp);
         Verifier verifier=new Verifier(pin);
         try{
             SSLContext ctx=SSLContext.getInstance("TLS");
@@ -100,7 +125,7 @@ final class Nearby extends Transport {
             }
             if(e instanceof IOException)throw (IOException)e;
             throw new IOException("TLS");
-        }
+        }finally{endOpening(carrier);}
     }
     // A queued observer is cheap; connecting is not. Never spawn one thread per tap.
     private static final ThreadPoolExecutor IO=new ThreadPoolExecutor(0,1,12,TimeUnit.SECONDS,
@@ -140,13 +165,16 @@ final class Nearby extends Transport {
             if(p!=null&&!p.failed&&!p.carrier.isClosed()&&p.isOpen()&&p.pin.equals(pin)&&!pin.isEmpty())return p;
             if(p!=null){connections.remove(endpoint);p.shutdown();}
             while(connections.size()>=2)connections.remove(connections.keySet().iterator().next()).shutdown();
+            long stamp=currentAttempt();
             SSLSocket tls=secure(endpoint,pin);
+            watchOpening(tls,stamp);
             p=new Peer(tls,pin,endpoint.startsWith("bt://"));
             try{
                 if(!p.connectBlocking(6,TimeUnit.SECONDS))throw new IOException("Channel closed");
                 connections.put(endpoint,p);
                 return p;
             }catch(Exception e){p.shutdown();throw new IOException("Channel unavailable");}
+            finally{endOpening(tls);}
         }
     }
     // A large unfragmented history frame can keep a pong queued behind it.
@@ -313,9 +341,16 @@ final class Nearby extends Transport {
     }
     Nearby(State state){super(state);}
     Reply post(String route,JsonObject packet,boolean auth)throws IOException{
-        try{return peer(state.endpoint,state.pin).post(route,packet,auth?state.cookie:"");}
+        long stamp=currentAttempt();
+        try{
+            Peer active=peer(state.endpoint,state.pin);
+            boolean read=probeSafe(route,packet)||route.startsWith("/pairing/")||route.endsWith("/reportRecognition");
+            if(read)watchOpening(active.carrier,stamp);
+            try{return active.post(route,packet,auth?state.cookie:"");}
+            finally{if(read)endOpening(active.carrier);}
+        }
         catch(Failure|SSLException|Fingerprint|ReadTimeout refused){throw refused;}
-        catch(IOException lost){throw new Unavailable(lost);}
+        catch(IOException lost){if(stamp!=currentAttempt())throw new InterruptedIOException();throw new Unavailable(lost);}
     }
     Stream feed(JsonArray frames,Consumer<JsonObject> receive,Runnable lost){return new Feed(frames,receive,lost);}
 }

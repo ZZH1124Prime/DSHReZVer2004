@@ -39,10 +39,14 @@ for item in sorted(methods):
 print('Checked',len(methods),'platform references in', 'APK' if apk else 'javac output')
 for item in sorted(unresolved):print('Manual review',*item)
 for item in sorted(higher):print(*item)
-assert methods and all(name in ('setImportantForContentCapture','getInsets','getLeft','getTop','getRight','getBottom','systemBars','ime','displayCutout','setExtras','left','top','right','bottom') or (apk and (level,cls,name)==(28,'android/widget/TextView','getTextMetricsParams')) for level,cls,name in higher)
+assert methods and all(name in ('setImportantForContentCapture','getInsets','getLeft','getTop','getRight','getBottom','systemBars','ime','displayCutout','setExtras','left','top','right','bottom') or (level,cls,name) in {(30,'android/bluetooth/BluetoothDevice','getAlias'),(28,'android/location/LocationManager','isLocationEnabled')} or (apk and (level,cls,name)==(28,'android/widget/TextView','getTextMetricsParams')) for level,cls,name in higher)
 
 src=Path("android/src/io/github/dshrezver2004/phone/Phone.java").read_text()
 assert 'if(Build.VERSION.SDK_INT>=30)field.setImportantForContentCapture' in Path('android/src/io/github/dshrezver2004/phone/Stone.java').read_text()
 assert 'if(Build.VERSION.SDK_INT>=35)root.setOnApplyWindowInsetsListener' in src
 assert 'if(Build.VERSION.SDK_INT>=33)' in src
+folder=Path('android/src/io/github/dshrezver2004/phone')
+for method,guard in [('.getAlias(', 'SDK_INT>=30?'),('.isLocationEnabled(', 'SDK_INT>=28&&')]:
+    calls=[line for f in folder.glob('*.java') for line in f.read_text().splitlines() if method in line]
+    assert calls and all(guard in line.split(method)[0] for line in calls),method
 print('App source guards present. Review library guards in DEX. Static check only.')

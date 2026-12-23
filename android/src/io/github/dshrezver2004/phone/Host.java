@@ -159,6 +159,7 @@ final class Host {
         if(!state.pin.isEmpty()&&!verified.pin.isEmpty()&&!state.pin.equals(verified.pin))
             throw new Failure("连接指纹已变化，请核实电脑身份。");
         if(!Nearby.local(verified.endpoint))state.links.clear();
+        if(!verified.hostName.isEmpty())state.hostName=verified.hostName;
         state.pin=verified.pin;
         state.links.addAll(verified.links);state.links.add(verified.endpoint);
         state.endpoint=verified.endpoint;state.deviceId=verified.deviceId;state.cookie=verified.cookie;
@@ -355,9 +356,9 @@ final class Host {
         JsonObject values=child(child(row,"projections"),"values");
         String value=text(values,"title");
         if(value.isEmpty())value=text(child(values,"title"),"title");
-        if(!value.trim().isEmpty())return value;
-        String id=text(row,"sessionId");
-        return "会话 · "+id.substring(Math.max(0,id.length()-8));
+        if(value.trim().isEmpty())value=text(row,"title");
+        if(!value.trim().isEmpty())return value.trim();
+        return flag(row,"running",true)?"正在生成…":"新会话";
     }
     static final class Snapshot {
         String route="",id,title,status="",retry="";

@@ -36,7 +36,7 @@ final class Vault implements DeviceSpace.Storage,BlueStore.Sealed {
             .setKeySize(256).build());
         return generator.generateKey();
     }
-    public <T>T read(Class<T> type,T fallback)throws IOException{
+    public synchronized <T>T read(Class<T> type,T fallback)throws IOException{
         byte[] raw;
         try{raw=file.readFully();}
         catch(FileNotFoundException e){if(file.getBaseFile().exists())throw e;return fallback;}
@@ -52,7 +52,7 @@ final class Vault implements DeviceSpace.Storage,BlueStore.Sealed {
         if(binding==null||!file.getBaseFile().getName().matches("blue[.][0-9a-f-]{36}[.][0-9]+"))throw new IOException();
         file.delete();if(file.getBaseFile().exists())throw new IOException();
     }
-    public void write(Object s)throws IOException{
+    public synchronized void write(Object s)throws IOException{
         FileOutputStream out=null;
         try{
             Cipher c=Cipher.getInstance("AES/GCM/NoPadding");

@@ -28,13 +28,34 @@ final class BlueStore {
         return storage.seal("blue."+UUID.fromString(c.current)+"."+n);
     }
     void checkpoint(Blue.Config c,int n,Blue.Turn t)throws IOException{entry(c,n).write(t);}
+    // Match the pinned session-title first-prompt fallback, 5 words /
+    // 40 UTF-8 bytes. No additional inference or provider request.
+    static String firstTitle(String input){
+        if(input==null)return "";
+        String line=input.replaceAll("[\\p{Z}\\s]+"," ").replaceAll("[\\p{Cc}\\p{Cf}]","").trim();
+        StringBuilder out=new StringBuilder();
+        for(int i=0,words=1,bytes=0;i<line.length();){
+            int cp=line.codePointAt(i);i+=Character.charCount(cp);
+            if(cp==' '&&++words>5)break;
+            bytes+=cp<128?1:cp<2048?2:cp<65536?3:4;
+            if(bytes>40)break;
+            out.appendCodePoint(cp);
+        }
+        return out.toString().trim();
+    }
+    String title(Blue.Config c,String id){
+        String current=c.names.getOrDefault(id,"");
+        if(!current.trim().isEmpty()||c.rooms.getOrDefault(id,0)==0)return current;
+        try{
+            Blue.Turn first=storage.seal("blue."+UUID.fromString(id)+".0").read(Blue.Turn.class,null);
+            return first==null?"":firstTitle(first.question);
+        }catch(IOException|IllegalArgumentException ignored){return "";}
+    }
     int reserve(Blue.Config c,Blue.Turn t)throws IOException{
         int n=c.rooms.getOrDefault(c.current,0);
         checkpoint(c,n,t);
-        if(n==0&&!c.names.containsKey(c.current)){
-            String first=t.question.trim().replaceAll("\\s+"," ");
-            c.names.put(c.current,first.substring(0,first.offsetByCodePoints(0,Math.min(36,first.codePointCount(0,first.length())))));
-        }
+        if(n==0&&c.names.getOrDefault(c.current,"").trim().isEmpty())
+            c.names.put(c.current,firstTitle(t.question));
         c.rooms.remove(c.current);c.rooms.put(c.current,n+1);
         c.updated.put(c.current,System.currentTimeMillis());
         if(c.book!=null)c.book.choices.put(c.current,c.book.active);

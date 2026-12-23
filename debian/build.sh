@@ -43,7 +43,8 @@ install -m 644 src/plugins/direct-outbound/{plugin.py,direct.mjs} "$runtime/plug
 python3 debian/visuals.py "$runtime"
 python3 debian/modes.py "$runtime"
 python3 debian/decorations.py "$runtime"
-for component in sidebar conversation;do
+python3 -I debian/history.py "$runtime"
+for component in sidebar conversation workspace;do
     "$runtime/bin/node" --check "$runtime/node_modules/@deepseek-ai/dsh-client-ui-$component/lib/client.js"
 done
 for entry in scope posix-state relay link nearby;do "$runtime/bin/node" --check "$runtime/plugins/private-entry/$entry.mjs";done

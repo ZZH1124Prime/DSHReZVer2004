@@ -88,8 +88,8 @@ public class NavUi{
   set("blue",true);set("active",true);set("local",storage);set("state",new Host.State());
   call("frame","loading");c.visible();idle();call("openBlue",(Object)null);uiQueue("BLUE_IO");
   tap("菜单");uiQueue("BLUE_IO");assertNotNull(find(root(),"本地记录"));tap("历史");uiQueue("BLUE_IO");
-  ListView rows=(ListView)get("remoteHistory");assertEquals(2,rows.getCount());
-  rows.performItemClick(rows.getChildAt(1),1,1);uiQueue("BLUE_IO");
+  ListView rows=(ListView)get("remoteHistory");assertEquals(3,rows.getCount());
+  rows.performItemClick(rows.getChildAt(2),2,2);uiQueue("BLUE_IO");
   assertEquals(first,get("blueRoom"));assertEquals(2L,((Host.Snapshot)get("page")).first);
   tap("更早");uiQueue("BLUE_IO");assertEquals(0L,((Host.Snapshot)get("page")).first);
   tap("较新");uiQueue("BLUE_IO");assertEquals(2L,((Host.Snapshot)get("page")).first);
@@ -97,6 +97,31 @@ public class NavUi{
   assertTrue(((Button)get("send")).isEnabled());assertEquals("草稿",((EditText)get("draft")).getText().toString());
   assertNotNull(find(root(),"展开思考过程"));assertNull(find(root(),"公开摘要"));
   shot("compact");System.out.println("PASS compact native "+root().getWidth()+"x"+root().getHeight()+" local recent + full list, older/newer, collapsed summary and foreground draft");
+ }
+ @Test public void dateRules()throws Exception{
+  TimeZone old=TimeZone.getDefault();
+  try{
+   TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+   List<JsonObject> rows=new ArrayList<>();
+   long midnight=java.time.Instant.parse("2026-10-05T00:00:00Z").toEpochMilli();
+   for(int i=0;i<20;i++)rows.add(Host.obj("updatedAt",midnight+i,"sessionId","s"+i));
+   HistorySource.Days d=new HistorySource.Days();d.rebuild(rows);
+   assertEquals(21,d.visible.size());assertEquals("s19",Host.text(d.visible.get(1),"sessionId"));
+   rows.add(Host.obj("updatedAt",midnight-1,"sessionId","older"));d.rebuild(rows);
+   assertEquals(22,d.visible.size());assertTrue(HistorySource.Days.header(d.visible.get(21)));
+   d.toggle(d.visible.get(21));d.rebuild(rows);assertEquals(23,d.visible.size());
+   TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));d.rebuild(rows);
+   assertEquals(21,d.visible.size());
+   rows.add(Host.obj("updatedAt",midnight,"sessionId","other","workspaceId","other"));
+   d.rebuild(rows);assertEquals(23,d.visible.size());
+   assertEquals("新会话",Host.title(Host.obj("sessionId","secret-id")));
+   assertEquals("正在生成…",Host.title(Host.obj("running",true)));
+   assertEquals("原生设置",Host.title(Host.obj("projections",Host.obj("values",Host.obj("title","原生设置")))));
+   assertEquals("one two three four five",BlueStore.firstTitle("one two three four five six"));
+   assertEquals("问题",BlueStore.firstTitle(" 问题  "));
+   assertTrue(BlueStore.firstTitle(String.join("",Collections.nCopies(64,"骨"))).getBytes("UTF-8").length<=40);
+   System.out.println("PASS 20/21, local midnight, timezone, other workspace, native/blank/in-progress titles, UTF-8 fallback");
+  }finally{TimeZone.setDefault(old);}
  }
  @Test public void historyList()throws Exception{
   ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
@@ -113,20 +138,23 @@ public class NavUi{
   System.out.println("HISTORY 600 rows nodes "+nodes(list)+" first layout us "+(System.nanoTime()-start)/1000);
   assertTrue("eager history inflation",nodes(list)<100);
   ListView view=(ListView)list;
-  assertEquals(items.size(),view.getCount());assertNotNull(find(view,"历史会话 0"));
-  view.setSelectionFromTop(350,-8);idle();
+  assertEquals(21,view.getCount());assertNotNull(find(view,"历史会话 0"));
+  view.performItemClick(view.getChildAt(0),0,0);idle();assertEquals(601,view.getCount());
+  view.performItemClick(view.getChildAt(0),0,0);idle();assertEquals(1,view.getCount());
+  view.performItemClick(view.getChildAt(0),0,0);idle();assertEquals(601,view.getCount());
+  view.setSelectionFromTop(351,-8);idle();
   assertNotNull(find(view,"历史会话 350"));int top=view.getChildAt(0).getTop();
   List<JsonObject> fresh=new ArrayList<>(items);fresh.add(0,Host.obj("sessionId","new","updatedAt",123456790L));
   call("sessions",fresh);idle();
   assertSame(view,layout.getChildAt(layout.getChildCount()-1));
-  assertEquals(351,view.getFirstVisiblePosition());assertEquals(top,view.getChildAt(0).getTop());
+  assertEquals(352,view.getFirstVisiblePosition());assertEquals(top,view.getChildAt(0).getTop());
   assertNotNull(find(view,"历史会话 350"));
-  view.setSelection(600);idle();assertNotNull(find(view,"历史会话 599"));
+  view.setSelection(601);idle();assertNotNull(find(view,"历史会话 599"));
   assertTrue(nodes(view)<100);
   // Use an unpaired vault: selecting the recycled last row must save its real id,
   // and a subsequent refresh has no permission to start any network operation.
   DeviceSpace offline=new DeviceSpace(new Memory(),h->{});set("vault",offline);
-  assertTrue(view.performItemClick(view.getChildAt(view.getChildCount()-1),600,600));uiQueue("SERIAL");
+  assertTrue(view.performItemClick(view.getChildAt(view.getChildCount()-1),601,601));uiQueue("SERIAL");
   assertEquals("room-599",offline.open().state.sid);
   System.out.println("PASS first, middle, retained anchor on prepend, recycled last entry opens correct id");
   p.onStop();c.destroy();
@@ -151,16 +179,62 @@ public class NavUi{
   s.creating="";s.request="pending";assertEquals(7200,Phone.retryDelay(s,lost,2));
   System.out.println("PASS bounded lease check, no shorter delay on TLS, denial or unknown operations");
  }
+ void skullTap()throws Exception{
+  View v=(View)get("eye");
+  long t=SystemClock.uptimeMillis();
+  for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){
+   MotionEvent e=MotionEvent.obtain(t,t+action*15,action,20,20,0);v.dispatchTouchEvent(e);e.recycle();
+  }
+ }
+ @Test public void bluetoothRecovery()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");
+  DeviceSpace store=new DeviceSpace(new Memory(),h->{});set("vault",store);
+  Host.State s=new Host.State();s.endpoint="bt://88:AA:BB:CC:DD:EE";s.cookie="fixture";s.hostName="Test PC";
+  s.pin=String.join("",Collections.nCopies(64,"a"));s.hostId=UUID.randomUUID().toString();s.deviceId=UUID.randomUUID().toString();
+  store.enroll(s,false,store.open().state.route(""));
+  store.rename(store.rows(0).get(0).key,"Test PC");
+  set("state",s);set("active",true);call("frame","loading");c.visible();idle();
+  Nearby.Connector original=Nearby.bluetooth;
+  try(java.net.ServerSocket hold=new java.net.ServerSocket(0,1,java.net.InetAddress.getByName("127.0.0.1"))){
+   hold.setSoTimeout(2000);
+   Nearby.bluetooth=a->new java.net.Socket("127.0.0.1",hold.getLocalPort());
+   call("refresh");
+   try(java.net.Socket silent=hold.accept()){
+    tap("菜单");Dialog d=panels.top();assertNotNull(d);tap("设备空间");uiQueue("DIRECTORY");
+    assertNotSame(d,panels.top());assertNotNull(find(root(),"连接 Test PC"));
+    tap("断开");uiQueue("SERIAL");uiQueue("SERIAL");assertEquals("paused",get("view"));
+    assertTrue(store.open().state.paired());
+   }
+   int[] attempts={0};
+   Nearby.bluetooth=a->{attempts[0]++;throw new java.net.ConnectException();};
+   store.activate(store.rows(0).get(0).key,false,false);
+   call("frame","loading");call("restore");uiQueue("SERIAL");uiQueue("SERIAL");
+   for(int n=0;n<6;n++){
+    Shadows.shadowOf(Looper.getMainLooper()).idleFor(26,TimeUnit.SECONDS);uiQueue("SERIAL");
+   }
+   assertEquals(4,attempts[0]);assertTrue((Boolean)get("stoppedRetries"));assertTrue(store.open().state.paired());
+   tap("菜单");tap("设备空间");uiQueue("DIRECTORY");assertNotNull(find(root(),"连接 Test PC"));
+   panels.clear();idle();
+   Nearby.bluetooth=a->{throw new Host.Failure("请开启蓝牙。");};
+   call("reconnectManually");uiQueue("SERIAL");
+   assertTrue((Boolean)get("stoppedRetries"));assertTrue(store.open().state.paired());assertNotNull(find(root(),"请开启蓝牙。"));
+   System.out.println("PASS real stalled TLS, menu and Device Space accessible, canceled without deleting pairing, 1 dial + 3 retries, Bluetooth off stops");
+  }finally{Nearby.bluetooth=original;Nearby.idle();c.destroy();}
+ }
  @Test public void twoBackends() throws Exception{
   ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
   p=c.get();panels=(Panels)get("panels");
   set("vault",new DeviceSpace(new Memory(),h->{}));
   BlueStore local=new BlueStore(n->new Memory());set("local",local);
   set("state",new Host.State());set("active",true);call("login");c.visible();idle();
-  tap("切换到独立聊天");uiQueue("BLUE_IO");assertTrue((Boolean)get("blue"));
+  skullTap();idle();assertFalse((Boolean)get("blue"));
+  Shadows.shadowOf(Looper.getMainLooper()).idleFor(110,TimeUnit.MILLISECONDS);skullTap();
+  uiQueue("BLUE_IO");assertTrue((Boolean)get("blue"));
   assertNotNull(find(root(),"独立聊天"));tap("独立聊天");uiQueue("BLUE_IO");
   assertNotNull(find(root(),"添加提供商"));tap("关闭");
-  tap("切换到远程对话");uiQueue("SERIAL");assertFalse((Boolean)get("blue"));
+  skullTap();idle();assertTrue((Boolean)get("blue"));
+  assertTrue(((View)get("eye")).performLongClick());uiQueue("SERIAL");assertFalse((Boolean)get("blue"));
   assertNotNull(find(root(),"远程对话"));assertNull(find(root(),"远程接管"));
   c.destroy();System.out.println("PASS actual skull toggle in both directions, local title picker and Back");
  }
@@ -190,7 +264,7 @@ public class NavUi{
   assertNotNull(find(root(),"连接超时，正在核对状态。"));shot("timeout");
   call("fault",new javax.net.ssl.SSLHandshakeException("untrusted"));idle();
   assertNotNull(find(root(),"TLS 验证失败，请检查证书和私有入口。"));shot("identity");
-  s.request="pending";s.pendingSid=s.sid;s.pendingHost=s.hostId;s.pendingDevice=s.deviceId;
+  call("resetRetry");s.request="pending";s.pendingSid=s.sid;s.pendingHost=s.hostId;s.pendingDevice=s.deviceId;
   call("fault",new Nearby.Unavailable(new java.io.EOFException()));idle();
   assertNotNull(find(root(),"上次提交未确认。正在核对历史，不会重发。"));shot("awaiting");
   assertSame(list,find(root(),"出行测试"));
@@ -405,7 +479,7 @@ public class NavUi{
     sample.deviceId=UUID.randomUUID().toString();sample.cookie="fixture";
     devices.enroll(sample,i!=0,devices.open().state.route(""));
   }
-  tap("设备空间");uiQueue("SERIAL");Dialog device=panels.top();assertNotSame(drawer,device);shot("devices");
+  tap("设备空间");uiQueue("DIRECTORY");Dialog device=panels.top();assertNotSame(drawer,device);shot("devices");
   tap("添加设备");shot("adding");tap("关闭");assertSame(device,panels.top());
   tap("⋯");Dialog opts=panels.top();shot("options");
   ListView menu=((AlertDialog)opts).getListView();menu.performItemClick(menu.getChildAt(0),0,0);idle();

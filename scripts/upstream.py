@@ -19,7 +19,7 @@ WEB = '@deepseek-ai/dsh-web-frontend/dist/'
 ICONS = {'apple-touch-icon.png':180, 'icon-192.png':192, 'icon-512.png':512,
          'icon-maskable-512.png':512, 'favicon.svg':32, 'favicon-dark.svg':32}
 JS = 'api-gateway api-session-controller client-connection client-remote-connection host-authentication-token llm-deepseek plugin-package-inventory-deepseek session-log-deepseek session-telemetry-otel web-deepseek-api'
-UI = 'client-remote-connection client-ui-conversation client-ui-layout client-ui-primitives client-ui-settings-account client-ui-sidebar'
+UI = 'client-remote-connection client-ui-conversation client-ui-layout client-ui-primitives client-ui-settings-account client-ui-sidebar client-ui-workspace'
 PATCHES = {'dsh-'+name+'/lib/index.js' for name in JS.split()} | {
     'dsh-'+name+'/lib/client.js' for name in UI.split()} | {'dsh-web-frontend/dist/index.html'}
 

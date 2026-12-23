@@ -90,7 +90,17 @@ final class DeviceSpace {
         }
     }
     synchronized List<Row> rows(long now)throws IOException{
-        Book b=load();List<Row> out=new ArrayList<>();
+        return rows(load(),now);
+    }
+    // A credential probe may hold the update lock while RFCOMM dials.
+    // Render only the last sealed snapshot, without migrating or writing it.
+    List<Row> savedRows(long now)throws IOException{
+        Book b=storage.read(Book.class,null);
+        if(b==null||b.format!=2||b.entries==null)return Collections.emptyList();
+        return rows(b,now);
+    }
+    private static List<Row> rows(Book b,long now){
+        List<Row> out=new ArrayList<>();
         for(Map.Entry<String,Slot> e:b.entries.entrySet())
             if(!e.getValue().state.endpoint.isEmpty())out.add(new Row(e.getKey(),e.getValue(),b,now));
         return out;

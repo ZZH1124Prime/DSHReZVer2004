@@ -23,14 +23,27 @@ final class Eye extends ImageView {
     Eye(Context c,Runnable toggle,Runnable leave){
         super(c);
         setFocusable(true);setClickable(true);setLongClickable(true);
-        setOnClickListener(v->toggle.run());
-        setOnLongClickListener(v->{leave.run();return true;});
+        GestureDetector gestures=new GestureDetector(c,new GestureDetector.SimpleOnGestureListener(){
+            @Override public boolean onDown(MotionEvent e){return true;}
+            @Override public boolean onDoubleTap(MotionEvent e){
+                if(color==0&&fill==0)toggle.run();
+                return true;
+            }
+            @Override public void onLongPress(MotionEvent e){performLongClick();}
+        });
+        setOnTouchListener((v,e)->{gestures.onTouchEvent(e);return true;});
+        // TalkBack dispatches a semantic activation, not a raw tap.
+        setOnClickListener(v->{
+            android.view.accessibility.AccessibilityManager a=(android.view.accessibility.AccessibilityManager)c.getSystemService(Context.ACCESSIBILITY_SERVICE);
+            if(a!=null&&a.isTouchExplorationEnabled()&&color==0&&fill==0)toggle.run();
+        });
+        setOnLongClickListener(v->{if(color!=0||fill>0)leave.run();return true;});
         mark=sprites(getResources())[2];paint.setFilterBitmap(true);
         phase(0,0);
     }
     void phase(float stage,int rgb){
         fill=stage;color=rgb;
-        setContentDescription(color==0?(fill>0?"正在打开，长按取消":"切换到独立聊天"):"切换到远程对话");
+        setContentDescription(color==0?(fill>0?"正在打开，长按取消":"双击切换到独立聊天"):"长按切换到远程对话");
         invalidate();
     }
     @Override protected void onDraw(Canvas canvas){

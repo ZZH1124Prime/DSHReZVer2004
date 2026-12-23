@@ -93,17 +93,19 @@ final class Radio {
     }
     private Socket dial(String mac)throws IOException{
         try{
+            long stamp=Nearby.currentAttempt();
             BluetoothAdapter a=adapter();
             if(BluetoothPicker.canScan(app)&&a.isDiscovering())a.cancelDiscovery();
             BluetoothDevice d=a.getRemoteDevice(mac);
             if(d.getBondState()!=BluetoothDevice.BOND_BONDED)throw new Host.Failure("请在「查找电脑」中选择蓝牙，重新配对。");
             BluetoothSocket b=d.createRfcommSocketToServiceRecord(Nearby.SERVICE);
+            Nearby.watchOpening(b,stamp);
             ScheduledFuture<?> timeout=TIMER.schedule(()->quiet(b),14,TimeUnit.SECONDS);
             try{
                 b.connect();
                 return Duplex.wrap(b,b.getInputStream(),b.getOutputStream());
             }catch(IOException|RuntimeException e){quiet(b);throw e;}
-            finally{timeout.cancel(false);}
+            finally{timeout.cancel(false);Nearby.endOpening(b);}
         }catch(SecurityException e){throw new Host.Failure("蓝牙连接权限已撤销。");}
     }
     private static void quiet(Closeable c){try{c.close();}catch(IOException ignored){}}

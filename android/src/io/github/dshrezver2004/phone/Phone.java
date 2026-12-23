@@ -179,6 +179,7 @@ public final class Phone extends Activity {
             final String target;
             try{target="自动选择".contentEquals(address.getText())?null:Nearby.endpoint(address.getText().toString().trim());}
             catch(Exception invalid){address.setError("请选择蓝牙设备或输入电脑的局域网 IP。");return;}
+            if(job&&!identified&&pendingText.isEmpty()){generation++;job=false;Nearby.cancelOpening();}
             if(job){address.setError("正在核对当前连接，请稍后重试。");return;}
             if(!panels.begin(dialog))return;
             main.removeCallbacks(tick);job=true;
@@ -201,6 +202,7 @@ public final class Phone extends Activity {
     private BackupSheet backup;
     private final Panels panels=new Panels();
     private boolean documentPause;
+    private Runnable pausedResult;
     private void alert(AlertDialog d){stone.dialog(d);panels.open(d);}
     private boolean ordinary(){return !blue;}
     private void menuRow(LinearLayout body,String text,Runnable task){
@@ -251,7 +253,7 @@ public final class Phone extends Activity {
         return layout;
     }
     private void drawer(boolean settings){
-        if(!active||changing||view.equals("loading"))return;
+        if(!active)return;
         final int key=generation;
         Dialog d=new Dialog(this);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -294,11 +296,12 @@ public final class Phone extends Activity {
                 LinearLayout recent=stack(true);add(body,recent,FULL,AUTO,0,6);
                 final boolean independent=blue;
                 final String owner=blue?"":state.route("");
-                (blue?BLUE_IO:SERIAL).execute(()->{
+                if(independent||identified&&!disconnected&&!job&&!stoppedRetries)(blue?BLUE_IO:SERIAL).execute(()->{
                     try{
                         HistorySource reader;
                         if(independent)reader=new HistorySource.Local(local);
                         else{
+                            if(key!=generation)return;
                             Host h=vault.open();
                             if(!owner.equals(h.state.route(""))||!h.state.paired())return;
                             reader=new HistorySource.Remote(h);
@@ -357,7 +360,9 @@ public final class Phone extends Activity {
     private static final int FULL=-1,AUTO=-2;
     private static final ExecutorService SERIAL=Executors.newSingleThreadExecutor();
     private final Handler main=new Handler(Looper.getMainLooper());
-    private int generation, failures, limit=12;
+    private volatile int generation;
+    private int failures, limit=12;
+    private static final ExecutorService DIRECTORY=Executors.newSingleThreadExecutor();
     private boolean active,job,identified;
     private LinearLayout root,bar;
     private TextView status,modeTitle;
@@ -385,6 +390,12 @@ public final class Phone extends Activity {
     private int linkRetries;
     private boolean stoppedRetries;
     private void resetRetry(){linkRetries=0;stoppedRetries=false;retryAt=0;}
+    private void connecting(){
+        if(blue||state==null||!state.paired())return;
+        notice((linkRetries>0?"正在重连 "+linkRetries+"/"+Host.RECONNECT_LIMIT:"正在连接")+" · 取消",false);
+        status.setMinimumHeight(dp(44));
+        status.setOnClickListener(v->disconnect());
+    }
     private void reconnectManually(){
         if(job||!active||blue||state==null||!state.paired()||"paused".equals(view))return;
         resetRetry();identified=false;failures=0;notice("正在重连…",false);refresh();
@@ -402,11 +413,16 @@ public final class Phone extends Activity {
         linkRetries++;after(delay);
     }
     private void nextRead(Exception e){
-        long delay=retryDelay(state,e,failures++);
-        if(e instanceof SSLException||e instanceof Host.Failure&&((Host.Failure)e).unauthorized){
-            main.removeCallbacks(tick);return;
+        // Never schedule on a rejected credential, a changed identity or
+        // an unavailable local permission. A late page is also bounded.
+        if(e instanceof Host.Failure||e instanceof SSLException){
+            stoppedRetries=true;main.removeCallbacks(tick);
+            if(state.paired()){
+                status.setOnClickListener(v->reconnectManually());status.setMinimumHeight(dp(44));
+            }
+            return;
         }
-        if(disconnected&&!(e instanceof Nearby.ReadTimeout))recoverLink(delay);else after(delay);
+        recoverLink(retryDelay(state,e,failures++));
     }
     private Host.State state;
     private Host.Snapshot page;
@@ -510,17 +526,22 @@ public final class Phone extends Activity {
         main.removeCallbacks(tick);job=true;
         int stamp=generation;
         SERIAL.execute(()->{
+            if(generation!=stamp)return;
             Host h=null;Object out;
-            try{h=vault.open();out=work.run(h);}
+            try{h=vault.open();if(generation!=stamp)return;out=work.run(h);}
             catch(Exception problem){out=problem;}
             final Host archive=h;final Object value=out;
-            main.post(()->{
+            Runnable deliver=()->{
                 if(!active||stamp!=generation)return;
                 job=false;
                 state=archive!=null?archive.state:null;
                 if(value instanceof Exception){rejected.accept((Exception)value);return;}
                 failures=0;
                 done.done(value);
+            };
+            main.post(()->{
+                if(!active&&documentPause&&stamp==generation)pausedResult=deliver;
+                else deliver.run();
             });
         });
     }
@@ -552,7 +573,7 @@ public final class Phone extends Activity {
             error instanceof SSLException?"TLS 验证失败，请检查证书和私有入口。":"连接中断，恢复后将重新读取状态。";
         if(state==null){frame("offline");add(root,button("重新读取",false,this::restore),FULL,dp(50),0,12);notice(msg,true);return;}
         if(!state.paired()){
-            identified=false;disconnectStream();
+            main.removeCallbacks(tick);resetRetry();identified=false;disconnectStream();
             login();notice(msg,true);return;
         }
         if(state.uncertain()){
@@ -615,10 +636,13 @@ public final class Phone extends Activity {
         if(documentPause){
             documentPause=false;
             if(nearbyPicker!=null)nearbyPicker.resume();
+            if(pausedResult!=null){
+                Runnable deliver=pausedResult;pausedResult=null;deliver.run();return;
+            }
             if(!blue&&state!=null&&state.paired()&&!"paused".equals(view))after(2500);
             return;
         }
-        if(stoppedRetries&&!blue){recoverLink(0);return;}
+        if(stoppedRetries&&!blue){job=false;return;}
         generation++;job=false;identified=false;if(blue){if("list".equals(view))select("");else openBlue(null);}else restore();
     }
     private final Runnable restRadio=()->{if(!active)SERIAL.execute(()->{if(!Nearby.foreground)Nearby.idle();});};
@@ -627,7 +651,7 @@ public final class Phone extends Activity {
         disconnectStream();
         if(documentPause){super.onStop();return;}
         if(nearbyPicker!=null)nearbyPicker.close();
-        panels.clear();generation++;
+        panels.clear();pausedResult=null;generation++;if(!blue&&!identified)Nearby.cancelOpening();
         stopBlue();changing=false;eye.phase(0,0);
         modeTitle.setText(EyeActions.title(blue));
         if(send!=null)send.setEnabled(false);
@@ -642,7 +666,10 @@ public final class Phone extends Activity {
             if(!h.state.ticketId.isEmpty()||!h.state.secret.isEmpty()||!h.state.code.isEmpty()){
                 h.state.clearTicket();h.save();
             }
-            return vault.paused()?null:Takeover.reconcile(h);
+            if(vault.paused())return null;
+            // The next refresh performs lease reconciliation and identity
+            // verification on the same bounded retry path.
+            return "";
         },v->{
             if(v==null){
                 frame("paused");notice("已断开",false);
@@ -731,6 +758,7 @@ public final class Phone extends Activity {
                 final int probe=generation;
                 SERIAL.execute(()->{
                     try{
+                        if(generation!=probe)return;
                         String pin=vault.trustedPin(value,"");
                         if(pin.isEmpty())Nearby.probe(value);
                         else throw new Nearby.Fingerprint(pin);
@@ -777,7 +805,9 @@ public final class Phone extends Activity {
             };
             SERIAL.execute(()->{
                 try{
+                    if(generation!=stamp)return;
                     Host.State candidate=vault.reuse(value,trusted,route);
+                    if(generation!=stamp)return;
                     if(candidate==null&&entry.length==0)throw new Host.Failure("请输入连接密码。");
                     if(candidate!=null&&!expected.isEmpty()&&!expected.equals(candidate.hostId))
                         throw new Host.Failure("电脑身份已变化。");
@@ -789,6 +819,7 @@ public final class Phone extends Activity {
                         if(adding&&!panels.begin(dialog))return;
                         SERIAL.execute(()->{
                             try{
+                                if(generation!=stamp)return;
                                 vault.enroll(verified,adding||candidate!=null,route);Nearby.keepOnly(value);
                                 main.post(()->{
                                     if(!active||generation!=stamp)return;
@@ -828,10 +859,9 @@ public final class Phone extends Activity {
         if(!active||blue||changing)return;
         final Dialog parent=panels.top();
         final int key=generation;
-        SERIAL.execute(()->{
+        DIRECTORY.execute(()->{
             try{
-                vault.rememberNames(radio::known);
-                List<DeviceSpace.Row> rows=vault.rows(System.currentTimeMillis());
+                List<DeviceSpace.Row> rows=vault.savedRows(System.currentTimeMillis());
                 main.post(()->{if(active&&generation==key&&panels.current(parent))showDevices(rows);});
             }catch(Exception e){main.post(()->{if(active&&generation==key&&panels.current(parent))Toast.makeText(this,"设备空间暂时无法读取。",Toast.LENGTH_SHORT).show();});}
         });
@@ -869,8 +899,10 @@ public final class Phone extends Activity {
     }
     private void connectDevice(DeviceSpace.Row row){
         if(row.active&&row.paired&&!"paused".equals(view)&&state!=null&&state.paired()){
-            panels.clear();
-            if(job)return;
+            if(job){
+                if(!pendingText.isEmpty())return;
+                resetSurface();disconnected=true;
+            }else panels.clear();
             main.removeCallbacks(tick);
             if(stoppedRetries||disconnected||"offline".equals(view)){
                 resetRetry();identified=false;failures=0;
@@ -924,6 +956,7 @@ public final class Phone extends Activity {
         resetSurface();int key=generation;disconnected=false;
         frame("loading");savedText=draftId="";state=null;
         SERIAL.execute(()->{
+            if(key!=generation)return;
             String report="";
             try{if(!vault.pause())report="未收到退出回执，原会话已停止续租。";}
             catch(Exception e){report="断开未确认，请核对设备状态。";}
@@ -937,6 +970,7 @@ public final class Phone extends Activity {
         frame("loading");savedText=draftId="";state=null;limit=12;
         notice("正在切换…",false);
         SERIAL.execute(()->{
+            if(key!=generation)return;
             String problem="";
             try{if(!vault.activate(id,repair,remove))problem="原设备未确认退出，已停止续租。";}
             catch(Exception e){problem=e instanceof Host.Failure?e.getMessage():"设备切换失败。";}
@@ -952,6 +986,7 @@ public final class Phone extends Activity {
         if(!state.paired()){login();return;}
         if(stoppedRetries)return;
         final boolean register=!identified;
+        if(register)connecting();
         final int pathAttempt=Math.max(0,failures-1);
         final boolean[] changedPath={false};
         Host.Snapshot previous=page;
@@ -963,7 +998,13 @@ public final class Phone extends Activity {
                 String note=Takeover.reconcile(h,pathAttempt);
                 if(!note.isEmpty())observed[0]=Host.obj("note",note);
             }
-            if(register)changedPath[0]=h.reconnect(pathAttempt);
+            if(register){
+                changedPath[0]=h.reconnect(pathAttempt);
+                if(h.state.hostName.isEmpty()&&h.state.endpoint.startsWith("bt://")){
+                    String name=radio.known(h.state.endpoint);
+                    if(!name.isEmpty()){h.state.hostName=name;h.save();}
+                }
+            }
             if(!h.state.creating.isEmpty()&&h.state.create&&!h.state.uncertain()&&h.state.lastGrant.isEmpty())h.newConversation(false);
             if(h.state.sid.isEmpty())return new HistorySource.Remote(h).list(40,null);
             if(window<0&&!register&&previous!=null&&(!previous.locked||previous.running)&&
@@ -990,10 +1031,11 @@ public final class Phone extends Activity {
         final boolean create=blue||state.create;
         String pendingSid=blue?"":state.pendingSid;
         boolean more;
-        SessionRows(List<?> rows){this.rows=rows;more=rows instanceof Host.Catalog&&((Host.Catalog)rows).more;}
+        final HistorySource.Days days=new HistorySource.Days();
+        SessionRows(List<?> rows){this.rows=rows;days.rebuild(rows);more=rows instanceof Host.Catalog&&((Host.Catalog)rows).more;}
         void next(){
             if(!active||job||!more||remoteHistory==null||remoteHistory.getAdapter()!=this||rows.isEmpty())return;
-            final JsonObject last=getItem(rows.size()-1);
+            final JsonObject last=(JsonObject)rows.get(rows.size()-1);
             loadCatalog(last,v->{
                 if(remoteHistory==null||remoteHistory.getAdapter()!=this)return;
                 Host.Catalog next=(Host.Catalog)v;
@@ -1007,11 +1049,37 @@ public final class Phone extends Activity {
                 notice("未能加载更多，滑动重试",true);
             });
         }
-        public int getCount(){return rows.size();}
-        public JsonObject getItem(int position){return (JsonObject)rows.get(position);}
+        public int getCount(){return days.visible.size()+(more?1:0);}
+        public JsonObject getItem(int position){return position==days.visible.size()?null:days.visible.get(position);}
         public long getItemId(int position){return position;}
-        String id(int position){return Host.text(getItem(position),"sessionId");}
+        public int getViewTypeCount(){return 3;}
+        public int getItemViewType(int i){return getItem(i)==null?2:HistorySource.Days.header(getItem(i))?1:0;}
+        String id(int position){
+            JsonObject x=getItem(position);
+            return x==null?"":HistorySource.Days.header(x)?"#"+Host.text(x,"_day"):Host.text(x,"sessionId");
+        }
+        void activate(int pos,View v){
+            JsonObject row=getItem(pos);
+            if(row==null){next();return;}
+            if(!HistorySource.Days.header(row)){select(id(pos));return;}
+            int offset=v==null?0:v.getTop();
+            days.toggle(row);days.rebuild(rows);notifyDataSetChanged();
+            remoteHistory.setSelectionFromTop(pos,offset);
+        }
         public View getView(int position,View recycled,ViewGroup parent){
+            if(getItemViewType(position)!=0){
+                TextView h=recycled==null?text("",13,MOSS,true):(TextView)recycled;
+                h.setMinHeight(dp(44));h.setGravity(Gravity.CENTER_VERTICAL);
+                h.setSingleLine();h.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                h.setPadding(dp(6),0,dp(6),0);
+                JsonObject header=getItem(position);
+                if(header==null){h.setText("加载更早会话");return h;}
+                int total=header.get("count").getAsInt(),count=header.get("shown").getAsInt();
+                String label=Host.text(header,"label");
+                h.setText((count==total?"▾  ":"▸  ")+label+"   "+(count>0&&count<total?count+"/":"")+total);
+                h.setContentDescription((count==total?"折叠 ":"展开 ")+label);
+                return h;
+            }
             LinearLayout card=(LinearLayout)recycled;
             if(card==null){
                 card=stack(true);card.setPadding(dp(6),dp(7),dp(6),dp(7));
@@ -1034,14 +1102,14 @@ public final class Phone extends Activity {
         }
         void refresh(List<?> next){
             more=next instanceof Host.Catalog&&((Host.Catalog)next).more;
-            if(pendingSid.equals(blue?"":state.pendingSid)&&rows.equals(next))return;
+            if(pendingSid.equals(blue?"":state.pendingSid)&&rows.equals(next)&&java.time.ZoneId.systemDefault().getId().equals(days.zone))return;
             // Keep the same row and pixel offset when another device moves a newer
             // session to the front. At the top, always show the newest session.
             int at=remoteHistory.getFirstVisiblePosition();
             View top=remoteHistory.getChildAt(0);
             int offset=top==null?0:top.getTop();
             String anchor=top!=null&&at>=0&&at<getCount()&&(at>0||offset<0)?id(at):"";
-            rows=next;pendingSid=blue?"":state.pendingSid;notifyDataSetChanged();
+            rows=next;days.rebuild(rows);pendingSid=blue?"":state.pendingSid;notifyDataSetChanged();
             if(!anchor.isEmpty())for(int i=0;i<getCount();i++){
                 if(anchor.equals(id(i))){remoteHistory.setSelectionFromTop(i,offset);break;}
             }
@@ -1065,6 +1133,12 @@ public final class Phone extends Activity {
         if(remoteHistory!=null&&!rows.isEmpty()){
             SessionRows adapter=(SessionRows)remoteHistory.getAdapter();
             if(adapter.create==(blue||state.create)){
+                if(adapter.rows.size()>rows.size()&&rows instanceof Host.Catalog&&((Host.Catalog)rows).more){
+                    Set<String> known=new HashSet<>();Host.Catalog merged=new Host.Catalog();
+                    for(Object x:rows){JsonObject r=(JsonObject)x;known.add(Host.text(r,"sessionId"));merged.add(r);}
+                    for(Object x:adapter.rows){JsonObject r=(JsonObject)x;if(known.add(Host.text(r,"sessionId")))merged.add(r);}
+                    merged.more=adapter.more;rows=merged;
+                }
                 adapter.refresh(rows);notice("",false);after(10000);return;
             }
         }
@@ -1091,11 +1165,11 @@ public final class Phone extends Activity {
                 public void onScroll(AbsListView l,int first,int visible,int total){
                     if(first>0)main.removeCallbacks(tick);
                     else if(!job&&total<=40)after(10000);
-                    if(adapter.more&&total>0&&visible+first>=total-4)adapter.next();
+                    if(adapter.more&&first>0&&visible+first>=total-4&&adapter.days.visible.size()>20)adapter.next();
                 }
             });
             remoteHistory.setOnItemClickListener((parent,v,i,item)->{
-                if(parent==remoteHistory&&active&&i>=0&&i<adapter.getCount())select(adapter.id(i));
+                if(parent==remoteHistory&&active&&i>=0&&i<adapter.getCount())adapter.activate(i,v);
             });
             add(root,remoteHistory,FULL,0,1,8);
         }
@@ -1186,6 +1260,7 @@ public final class Phone extends Activity {
     private void backToList(){if(!changing)select("");}
     @Override public void onBackPressed(){
         if(panels.back())return;
+        if(!blue&&state!=null&&state.paired()&&job&&!identified){disconnect();return;}
         if(changing)leave();
         else if(view.equals("blue")||view.equals("room")||view.equals("offline"))backToList();
         else super.onBackPressed();
@@ -1591,18 +1666,19 @@ public final class Phone extends Activity {
     // All mode transitions invalidate callbacks, including delayed polls and dialogs.
     private void resetSurface(){
         resetRetry();
-        panels.clear();generation++;job=false;main.removeCallbacks(tick);disconnectStream();identified=false;
+        generation++;Nearby.cancelOpening();panels.clear();job=false;main.removeCallbacks(tick);disconnectStream();identified=false;
         changing=false;syncNote="";pendingText=unsent="";
         historyWindow=-1;windows.clear();
     }
     private void leave(){
         if(!active||(!blue&&!changing))return;
+        if(blue&&busyLocal())return;
         stopBlue();resetSurface();blue=false;blueRoom=blueRoomName=blueModel="";blueConfigured=false;windows.clear();
         frame("loading");restore();
     }
     private void toggleBackend(){
         if(!active||changing)return;
-        if(blue){if(!busyLocal())leave();return;}
+        if(blue)return;
         if(job&&!pendingText.isEmpty()){notice("正在提交，请稍候。",false);return;}
         resetSurface();SERIAL.execute(Nearby::idle);blue=true;windows.clear();blueEnd=-1;openBlue(null);
     }
@@ -1685,7 +1761,7 @@ public final class Phone extends Activity {
     private void localEdit(boolean remove){
         if(!blue||exchange!=null||changing||stopping||blueRoom.isEmpty())return;
         String target=blueRoom;int key=generation;
-        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(!blueRoomName.isEmpty()?blueRoomName:"对话 "+target.substring(0,6));
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle(!blueRoomName.isEmpty()?blueRoomName:"新会话");
         EditText title=input("会话名称",false);title.setInputType(InputType.TYPE_CLASS_TEXT);
         if(remove)b.setMessage("仅删除此手机上的当前独立对话，无法恢复。");else b.setView(insetInput(title));
         if(!remove)title.setText(blueRoomName);

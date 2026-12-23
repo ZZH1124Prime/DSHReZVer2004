@@ -129,14 +129,14 @@ function event(e){
   }else if(type!=='turn/start')return {type:'other',seq}
   return {type,seq,data:safe}
 }
-function title(v){return typeof v?.title==='string'?v.title:''}
+function title(v){return typeof v?.title==='string'?v.title:typeof v?.title?.title==='string'?v.title.title:''}
 function pending(arr){return Array.isArray(arr)?arr.map(()=>true):[true]}
 function safeResult(method,v){
   switch(method){
     case 'deviceHub/reportRecognition':return {}
     case 'session/list':return {items:v.items.filter(x=>!x.parentSessionId).map(x=>({
       sessionId:x.sessionId,updatedAt:x.updatedAt,running:x.running,formatStatus:x.formatStatus,
-      agentAvailable:x.agentAvailable,projections:{values:{title:title(x.projections?.values)}}}))}
+      agentAvailable:x.agentAvailable,projections:{values:{title:title(x.projections?.values)||title(x)}}}))}
     case 'session/projections':{
       const boxes=v.values?.inbox?.queues??v.values?.inbox
       return {kind:v.kind,asOfSeq:v.asOfSeq,values:{inbox:{'next-turn':pending(boxes?.['next-turn']),'next-step':pending(boxes?.['next-step'])}}}
@@ -657,6 +657,18 @@ export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
     const safe=safeResult(endpoint,v)
     if(endpoint==='session/list'){
       const result=query?mobileCatalog(safe.items,query):safe
+      // Existing workspace identities and labels only, no checkout paths.
+      if(query?.count){
+        const page=new Map(result.items.map(row=>[row.sessionId,row]))
+        for(const w of gateway.ctx.get('workspaceRegistry').list()){
+          for(const id of w.sessionIds){
+            const row=page.get(id)
+            if(!row||row.workspaceId)continue
+            row.workspaceId=w.id
+            row.workspaceTitle=String(w.title??'').slice(0,100)
+          }
+        }
+      }
       d.visible=new Set(safe.items.map(x=>x.sessionId))
       return ok(result)
     }

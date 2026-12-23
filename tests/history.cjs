@@ -1,0 +1,25 @@
+// Pure view projection used by both rc.4 list modes. No access to real sessions.
+const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict')
+const source=fs.readFileSync(path.resolve(__dirname,'../src/client/history.js'),'utf8')
+const days=new Function(source+'\nreturn rezDays')()
+const midnight=Date.UTC(2026,11,21)
+const rows=Array.from({length:51},(_,n)=>({id:'s'+n,updatedAt:midnight+n}))
+const choices=new Map()
+process.env.TZ='UTC'
+assert.equal(days(rows.slice(1),'a',choices).length,51)
+let exact=days(rows,'a',choices)
+assert.deepEqual([exact.length,exact[0].count,exact[0].total,exact[1].id],[51,50,51,'s50'])
+choices.set(exact[0].key,true)
+assert.equal(days(rows,'a',choices).length,52)
+assert.equal(days(rows,'b',choices).length,51)
+choices.set(exact[0].key,false)
+assert.equal(days(rows,'a',choices).length,1)
+assert.equal(days(rows,'a',choices,'s0').length,52)
+const earlier={id:'earlier',updatedAt:midnight-1}
+let cross=days([...rows,earlier],'b',choices)
+assert.equal(cross.length,52);assert.equal(cross[51].count,0)
+process.env.TZ='Asia/Shanghai'
+assert.equal(days([...rows,earlier],'b',choices).length,51)
+assert.equal(days([{id:'blank',blank:true},{id:'pin',pinned:true},...rows],'b',choices).length,53)
+assert.equal(rows[0].id,'s0')
+console.log('PASS flat and workspace projection 50/51, same day, reveal, collapse, workspace isolation, timezone, pin and blank')

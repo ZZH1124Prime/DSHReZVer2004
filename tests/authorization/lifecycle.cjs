@@ -157,6 +157,18 @@ app.whenReady().then(async()=>{
    }
    assert(found)
    console.log('TEST PASS CLI-authored session visible on same Host')
+   if(mode==='lifecycle'){
+     const js=src=>win.webContents.executeJavaScript(src)
+     const n=await js('document.querySelectorAll("[data-rez-day]").length')
+     assert(n>0,'history day missing')
+     await js('document.querySelector("[data-rez-day]").click()')
+     await wait(350)
+     assert(await js('!document.body.innerText.includes("隔离共用会话")'))
+     await js('document.querySelector("[data-rez-day]").click()')
+     await wait(350)
+     assert(await js('document.body.innerText.includes("隔离共用会话")'))
+     console.log('TEST PASS inline calendar day collapse and reopen retained original session')
+   }
  }
  const action=label=>menu.items.find(x=>x.label===label).click()
  if(mode==='mobile-close'){
