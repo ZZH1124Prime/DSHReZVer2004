@@ -1,0 +1,13 @@
+4241c14a7727c34feea6507ec801318a3d4a90f070e4525681079fb94ee4c593  com/google/code/gson/gson/2.10.1/gson-2.10.1.jar
+eae29213e4f16515639c28957200f011b3967fffcada1962cf0255d24919c22f  org/java-websocket/Java-WebSocket/1.6.0/Java-WebSocket-1.6.0.jar
+e7c2a48e8515ba1f49fa637d57b4e2f590b3f5bd97407ac699c3aa5efb1204a9  org/slf4j/slf4j-api/2.0.13/slf4j-api-2.0.13.jar
+8962a107b4a8bdf80b6c17e470cd3614ad3329643833ff5cf0c60c7dce9deaac  org/slf4j/slf4j-nop/2.0.13/slf4j-nop-2.0.13.jar
+fd38aecef680649894ffd7b434e10081fc609e260c63e16c4323a3eaa2a9f096  com/atlassian/commonmark/commonmark/0.13.0/commonmark-0.13.0.jar
+b4709a5149cd3cbfb9762216955ba0576abc88b52973b30dd6f697a7a6290d15  com/atlassian/commonmark/commonmark-ext-gfm-tables/0.13.0/commonmark-ext-gfm-tables-0.13.0.jar
+5f3ad6d147eeab88f99b4f0f7be42969e1e876d4d3b851abd57a71b4af80ea6f  com/atlassian/commonmark/commonmark-ext-gfm-strikethrough/0.13.0/commonmark-ext-gfm-strikethrough-0.13.0.jar
+b16824328d45ed86892f7f8aa74a542fc361b8a94004de8ca5ae86113b78a89f  ru/noties/jlatexmath-android/0.2.0/jlatexmath-android-0.2.0.aar
+29e4c1de9aefa3d3c7f8a7948ba24c3696adc34b29e3d7d106eb35e8fa2c85fd  io/noties/markwon/core/4.6.2/core-4.6.2.aar
+8ae267e82d66026b815cfc00a53f8262e775b585377825dca651912edbcf5759  io/noties/markwon/ext-tables/4.6.2/ext-tables-4.6.2.aar
+222b87862dae20706ca8c5c853c831440d9062088ed27d4eccb0ed80f8df1d38  io/noties/markwon/ext-strikethrough/4.6.2/ext-strikethrough-4.6.2.aar
+eecb2f04bc8f1f2877b262abb0d62c863cdeed65be974a39d5a52cc133f218f1  io/noties/markwon/ext-latex/4.6.2/ext-latex-4.6.2.aar
+b3271c63cce11282fffe6435afd74746b3cb78191ddac1ef874058ec9e2ac88d  io/noties/markwon/inline-parser/4.6.2/inline-parser-4.6.2.aar

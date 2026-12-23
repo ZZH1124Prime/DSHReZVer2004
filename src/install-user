@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -I
+"""Install an immutable release for the current desktop user; never interrupt active work."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+os.umask(0o077)
+if os.geteuid()==0: raise SystemExit('Use the desktop account, without sudo.')
+source=Path(__file__).resolve().parent
+version=(source/'VERSION').read_text().strip()
+if not re.fullmatch(r'[a-zA-Z0-9._+-]+',version) or version in ('.','..'): raise SystemExit('Invalid build id')
+app='dshrezver2004'
+home=Path.home()
+base=home/'.local/opt'/app
+base.mkdir(parents=True,exist_ok=True)
+target=base/version
+current=base/'current'
+manager=base/'manager'
+cli=home/'.local/bin'/app
+if cli.is_symlink() and os.readlink(cli) not in (str(current/'client'/app),str(manager/'client'/app)) or (cli.exists() and not cli.is_symlink()):raise SystemExit('CLI path already occupied')
+service=home/'.config/systemd/user'/f'{app}.service'
+menu=home/'.local/share/applications'/f'{app}.desktop'
+
+def publish(file,contents,mode=0o600):
+    file.parent.mkdir(parents=True,exist_ok=True)
+    temp=file.with_name('.'+file.name+'.new-'+str(os.getpid()))
+    with temp.open('x') as stream:stream.write(contents)
+    temp.chmod(mode);os.replace(temp,file)
+
+def point(link,location):
+    temp=link.with_name('.'+link.name+'.new-'+str(os.getpid()))
+    temp.symlink_to(location);os.replace(temp,link)
+
+def system(*args,check=True):
+    return subprocess.run(['systemctl','--user',*args],check=check,stdout=subprocess.DEVNULL)
+
+if current.exists() and not current.is_symlink():raise SystemExit('Refusing to overwrite an unrelated installation.')
+if not current.exists() and any(p.exists() for p in [service,menu]):raise SystemExit('Unexpected launcher or service already exists, inspect it before installing.')
+if target.is_symlink() or manager.exists() and not manager.is_symlink():raise SystemExit('Unexpected release path')
+if target.exists():
+    subprocess.run(['sha256sum','--check','--quiet','manifest.sha256'],cwd=target,check=True)
+    if (target/'manifest.sha256').read_bytes()!=(source/'manifest.sha256').read_bytes():
+        raise SystemExit('This build id already exists with different contents. Increase the revision.')
+else:
+    with TemporaryDirectory(dir=base,prefix='.stage-') as temp:
+        stage=Path(temp)/'payload'
+        shutil.copytree(source,stage,symlinks=True)
+        subprocess.run(['sha256sum','--check','--quiet','manifest.sha256'],cwd=stage,check=True)
+        for file in stage.rglob('*'):
+            if file.is_symlink() and stage not in file.resolve().parents:raise SystemExit('Unexpected external symlink')
+        subprocess.run([str(stage/'bin/node'),'--version'],check=True)
+        stage.rename(target)
+prior_state=subprocess.run(['systemctl','--user','show',app+'.service','-p','ActiveState','--value'],stdout=subprocess.PIPE,text=True)
+if prior_state.returncode and service.exists():raise SystemExit('Cannot verify existing service state. No change made to the active release.')
+active=prior_state.stdout.strip() not in ('inactive','')
+if current.is_symlink() and current.resolve()!=target:point(base/'previous',current.resolve().name)
+point(current,version)
+cli.parent.mkdir(parents=True,exist_ok=True)
+point(manager,version)
+point(cli,str(manager/'client'/app))
+publish(service,(target/'packaging/dshrezver2004.service').read_text())
+content=(target/'packaging/dshrezver2004.desktop').read_text().replace('/opt/dshrezver2004/',str(current)+'/')
+publish(menu,content,0o755)
+cli_menu=menu.with_name('dshrezver2004-cli.desktop')
+cli_content=(target/'packaging/dshrezver2004-cli.desktop').read_text().replace('/opt/dshrezver2004/',str(manager)+'/')
+def own_shortcut(path,expected):
+    if path.is_symlink():return False
+    if not path.exists():return True
+    return path.is_file() and path.read_text() in (expected,expected.replace('client/app.png','client/dshrezver2004.svg'))
+if own_shortcut(cli_menu,cli_content):publish(cli_menu,cli_content,0o755)
+desktop=Path(subprocess.check_output(['xdg-user-dir','DESKTOP'],text=True).strip()) if shutil.which('xdg-user-dir') else home/'Desktop'
+shortcut=desktop/'DSHReZVer2004.desktop'
+if desktop.is_dir() and desktop!=home and own_shortcut(shortcut,content):
+    publish(shortcut,content,0o755)
+system('daemon-reload')
+system('enable',app)
+if not active:
+    system('start',app)
+    subprocess.run([str(current/'client/open'),'--check'],check=True)
+    subprocess.run([str(cli),'config','save'],check=True)
+else:
+    print('Running sessions retained. Changes take effect at the next planned Host restart.')
+print('Installed DSHReZVer2004',version,'at',target)

@@ -1,0 +1,1 @@
+{"id":"direct-outbound","api":1,"upstream":"0.3.0-rc.4","defaultEnabled":false,"purpose":"Pin DSH DeepSeek fetch sockets to a physical IPv4 interface"}

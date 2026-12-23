@@ -1,0 +1,115 @@
+/* Inherit the original font metrics, target sizes and control state. */
+html[data-rez-theme="stone"] body{
+ --dsw-alias-bg-base:var(--rez-chalk)!important;
+ --dsw-alias-bg-layer-1:var(--rez-chalk)!important;
+ --dsw-alias-bg-layer-2:var(--rez-paper)!important;
+ --dsw-alias-bg-layer-3:var(--rez-paper)!important;
+ --dsw-alias-bg-module-platform:var(--rez-stone)!important;
+ --dsw-alias-bg-overlay:var(--rez-selected)!important;
+ --dsw-alias-border-l2:var(--rez-edge)!important;
+ --dsw-alias-border-l3:var(--rez-shadow)!important;
+ --dsw-alias-border-selected:var(--rez-moss)!important;
+ --dsw-alias-label-primary:var(--rez-ink)!important;
+ --dsw-alias-label-caption:var(--rez-muted)!important;
+ --dsw-alias-label-secondary:var(--rez-muted)!important;
+ --dsw-alias-label-tertiary:var(--rez-muted)!important;
+ --dsw-alias-label-primary-dimmed:var(--rez-ink)!important;
+ --dsw-alias-menu-icon:var(--rez-muted)!important;
+ --dsw-menu-surface-fill:var(--rez-paper)!important;
+ --dsw-alias-card-fill:var(--rez-stone)!important;
+ --dsw-alias-card-fill-hover:var(--rez-selected)!important;
+ --dsw-specific-input-major:var(--rez-paper)!important;
+ --dsw-specific-login-input:var(--rez-stone)!important;
+ --dsw-specific-sidebar-fill:var(--rez-stone)!important;
+ --dsw-specific-sidebar-nav-item-active:var(--rez-selected)!important;
+ --dsw-specific-sidebar-nav-item-active-accent:var(--rez-selected)!important;
+ --dsw-alias-brand-primary:var(--rez-ink)!important;
+ --dsw-alias-brand-text:var(--rez-ink)!important;
+ --dsw-alias-brand-primary-new-colorprimary-new-color:var(--rez-moss)!important;
+ --dsw-alias-state-business-primary:var(--rez-moss)!important;
+ --dsw-alias-state-business-tertiary:var(--rez-selected)!important;
+ --dsw-alias-button-ghost-active-fill:var(--rez-selected)!important;
+ --dsw-alias-button-ghost-active-hover:var(--rez-edge)!important;
+ --dsw-alias-button-primary-fill:var(--rez-ink)!important;
+ --dsw-alias-button-primary-hover:var(--rez-moss)!important;
+ --dsw-alias-button-elevated-fill:var(--rez-paper)!important;
+ --dsw-alias-button-floating-fill:var(--rez-paper)!important;
+ --dsw-alias-button-floating-hover:var(--rez-selected)!important;
+ --rez-raised:inset 0 0 0 1px var(--rez-edge),inset 0 2px 0 var(--rez-highlight),0 1px 1px rgb(45 34 25 / 9%);
+ --rez-inset:inset 0 1px 3px rgb(28 24 21 / 18%),inset 0 -1px var(--rez-highlight);
+ --rez-honed:linear-gradient(163deg,transparent 31%,rgb(137 121 94 / 8%) 33%,transparent 36%),
+   linear-gradient(151deg,transparent 32%,rgb(137 121 94 / 7%) 34%,transparent 36%),
+   linear-gradient(145deg,var(--rez-highlight),var(--rez-chalk) 55%,var(--rez-stone));
+ background-color:var(--rez-chalk);color:var(--rez-ink)
+}
+html[data-rez-theme] [data-slot="sidebar.brand.name"] [class$="_buildVersion"]{display:none}
+html[data-rez-theme] [data-slot="sidebar.brand.name"] [class$="_localBuildTitle"]{color:var(--rez-ink)}
+html[data-rez-theme] #root .uV2eYG_card{
+ box-shadow:inset 0 1px 2px rgb(38 33 28 / 6%),inset 0 0 0 1px var(--rez-edge),0 3px 12px rgb(38 33 28 / 4%)
+}
+html[data-rez-theme] #root .uV2eYG_card:focus-within{box-shadow:inset 0 0 0 1px var(--rez-moss),0 2px 6px rgb(38 33 28 / 5%)}
+html[data-rez-theme] :is([role="menu"],[role="listbox"],[role="dialog"]){border-color:var(--rez-edge)}
+html[data-rez-theme] :is(button,[role="button"],[role="tab"],[role="menuitem"],[role="option"]):focus-visible,
+html[data-rez-theme] :is(#auth-card,.rez-failure) :is(a,input):focus-visible{
+ outline:2px solid var(--rez-focus);outline-offset:2px
+}
+html[data-rez-theme] :is([aria-selected="true"],[aria-current="page"],[aria-pressed="true"],[data-active="true"]) svg[data-icon]{
+ color:var(--rez-accent)
+}
+html[data-rez-theme] :is(button,[role="tab"],[role="menuitem"]):not(:disabled,[aria-disabled="true"]):active{
+ box-shadow:var(--rez-inset)
+}
+@media(hover:hover) {
+ html[data-rez-theme] :is([role="menuitem"],[role="option"],button:has(>svg[data-icon])):not(:disabled,[aria-disabled="true"],[aria-pressed="true"]):hover{
+  background-color:var(--rez-selected);color:var(--rez-ink)
+ }
+}
+/* rc.4 uses a single control for send, retry, pending and stop. */
+html[data-rez-theme] [data-slot="sidebar.session.action"] button,
+html[data-rez-theme] #root button.uV2eYG_primary,html[data-rez-theme] #auth-card button,
+html[data-rez-theme] .rez-failure a{
+ color:var(--rez-ink);background:linear-gradient(155deg,var(--rez-paper),var(--rez-stone));
+ box-shadow:var(--rez-raised);border-radius:9px
+}
+html[data-rez-theme] #root button.uV2eYG_primary:has(>svg>rect){color:var(--rez-accent)}
+html[data-rez-theme] #root button.uV2eYG_primary:disabled:not([data-sending]){color:var(--rez-muted)}
+@media(hover:hover) {
+ html[data-rez-theme] [data-slot="sidebar.session.action"] button:enabled:hover,
+ html[data-rez-theme] #root button.uV2eYG_primary:enabled:hover,
+ html[data-rez-theme] #auth-card button:enabled:hover,html[data-rez-theme] .rez-failure a:hover{
+  background:var(--rez-honed);box-shadow:var(--rez-raised),0 2px 4px rgb(40 32 22 / 9%)
+ }
+}
+html[data-rez-theme] [data-slot="sidebar.session.action"] button:enabled:active,
+html[data-rez-theme] #root button.uV2eYG_primary:enabled:active,
+html[data-rez-theme] #auth-card button:enabled:active,html[data-rez-theme] .rez-failure a:active{
+ background:var(--rez-selected);box-shadow:var(--rez-inset)
+}
+html[data-rez-theme] body.rez-pair{background:var(--rez-stone);--rez-focus:var(--rez-moss)}
+html[data-rez-theme] #auth-card:not(:has(.methods)),html[data-rez-theme] #auth-card .methods>*{
+ background:var(--rez-paper);border-color:var(--rez-edge);box-shadow:0 3px 8px rgb(30 24 16 / 5%)
+}
+html[data-rez-theme] #auth-card input:not([aria-invalid="true"]){
+ background:var(--rez-chalk);border-color:var(--rez-edge);box-shadow:var(--rez-inset)
+}
+html[data-rez-theme] #auth-card :is(h1,h2),html[data-rez-theme] .wordmark{color:var(--rez-moss)}
+html[data-rez-theme] #auth-card .error{color:var(--rez-accent)}
+html[data-rez-theme] .rez-failure{padding:10vh 9vw;font:16px system-ui}
+html[data-rez-theme] .rez-failure div{margin:24px 0;color:var(--rez-muted)}
+html[data-rez-theme] .rez-failure a{display:inline-block;padding:10px 16px;margin:0 12px 12px 0;text-decoration:none}
+@media(forced-colors:active){
+ html[data-rez-theme] :is(button,#auth-card input,.rez-failure a){outline:1px solid ButtonText}
+ html[data-rez-theme] :focus-visible{outline:2px solid Highlight!important}
+}
+/* The ui-primitives button variants also cover settings, account and pairing. */
+html[data-rez-theme] button.D8qCfW_outline:not(:disabled,[aria-disabled=true]){
+ background-color:var(--rez-paper);
+ box-shadow:var(--rez-raised)
+}
+html[data-rez-theme] button.D8qCfW_primary{
+ box-shadow:inset 0 1px rgb(255 255 255 / 13%),inset 0 -1px rgb(0 0 0 / 13%),0 1px 2px rgb(26 22 19 / 10%)
+}
+@media(hover:hover){
+ html[data-rez-theme] button.D8qCfW_outline:enabled:not([aria-disabled=true]):hover{background:var(--rez-honed)}
+}
+html[data-rez-theme] button:is(.D8qCfW_outline,.D8qCfW_primary):enabled:not([aria-disabled=true]):active{box-shadow:var(--rez-inset)}

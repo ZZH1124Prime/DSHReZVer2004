@@ -1,0 +1,5 @@
+{
+  "enabled": false,
+  "private_https_root": "https://dshrez.example.internal/",
+  "approved_host": "dshrez.example.internal"
+}

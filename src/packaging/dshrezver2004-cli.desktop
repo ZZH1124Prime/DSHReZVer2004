@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DSHReZVer2004 CLI
+Comment[zh_CN]=不依赖图形客户端的本机管理终端
+Comment=Local management console
+Exec=/opt/dshrezver2004/client/dshrezver2004 shell
+Icon=/opt/dshrezver2004/client/app.png
+Terminal=true
+Categories=Development;
+StartupNotify=false

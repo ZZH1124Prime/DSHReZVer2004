@@ -1,0 +1,35 @@
+# Applied after the stock Web profile and local plug-ins.
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: session-telemetry-otel
+  config:
+    mode: DISABLED
+- id: session-title-llm
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: ui-settings-session-log
+  disabled: true
+- id: client-ui-creation-recommendations
+  disabled: true
+- id: client-ui-plugin-recommendations
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: client-ui-action-cards
+  disabled: true
+- id: action-cards
+  disabled: true
+- id: ui-brand-official
+  disabled: true
+- id: session-auto-resume
+  disabled: true
+- id: workspace-controller
+  config:
+    documentsDirectory: !!js process.cwd()

@@ -1,0 +1,400 @@
+#!/usr/bin/python3 -I
+import gi,sys,subprocess,threading,json,os
+from pathlib import Path
+gi.require_version('Gtk','3.0')
+gi.require_version('Gdk','3.0')
+from gi.repository import Gio,Gtk,GLib,Gdk,GdkPixbuf,Pango
+TITLE='DSHReZVer2004'
+CLIENT=Path(__file__).resolve().parent
+CLI=CLIENT/'dshrezver2004'
+THEME=CLIENT.parent/'ui-theme'
+ICON={'打开 CLI':'terminal','允许':'check','拒绝':'close'}
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(CLIENT))
+import connections as api
+from connections import PHONE,DIRECT
+def dark():
+    settings=Gtk.Settings.get_default()
+    theme=os.environ.get('GTK_THEME') or settings.get_property('gtk-theme-name') or ''
+    return 'dark' in theme.lower() or settings.get_property('gtk-application-prefer-dark-theme')
+
+def art(icon,large=False):
+    folder=THEME/('dark' if dark() else 'light')
+    path=folder/(icon+('-large' if large else '')+'.png')
+    return path if path.is_file() else THEME/(icon+'.png')
+
+def appearance():
+    # GTK providers are process local, never change desktop preferences.
+    if not (THEME/'gtk.css').is_file():return
+    provider=Gtk.CssProvider()
+    style=THEME/('gtk-dark.css' if dark() else 'gtk.css')
+    provider.load_from_path(str(style if style.is_file() else THEME/'gtk.css'))
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),provider,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+def button(title,cb):
+    b=Gtk.Button(label=title)
+    icon=art(ICON.get(title,''))
+    if icon.is_file():
+        b.set_image(Gtk.Image.new_from_file(str(icon)))
+        b.set_always_show_image(True)
+    b.connect('clicked',lambda *_:cb())
+    return b
+
+def background(task,callback):
+    def worker():
+        try:out=task()
+        except Exception as exc:out=exc
+        def finish():
+            callback(out)
+            return False
+        GLib.idle_add(finish)
+    threading.Thread(target=worker,daemon=True).start()
+
+
+def stack(gap=10):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=gap)
+def label(text,name='rez-detail'):
+    l=Gtk.Label(label=text,name=name,xalign=0)
+    l.set_line_wrap(True);l.set_max_width_chars(46)
+    return l
+def item(box,value,expand=False):
+    box.pack_start(value,expand,expand,0);return value
+def console_fallback():
+    return subprocess.Popen(['x-terminal-emulator','-e',str(CLI),'shell'],start_new_session=True)
+
+def color(value):
+    c=Gdk.RGBA()
+    c.parse(value)
+    return c
+
+def console(window):
+    # Run exactly the local CLI in a PTY. Never pass the web renderer a shell.
+    gi.require_version('Vte','2.91')
+    from gi.repository import Vte
+    palette=json.loads((THEME/'manifest.json').read_text())['dark' if dark() else 'palette']
+    terminal=Vte.Terminal()
+    terminal.set_font(Pango.FontDescription.from_string('Monospace 10.5'))
+    terminal.set_scrollback_lines(3000)
+    terminal.set_size(74,12)
+    terminal.set_allow_hyperlink(False)
+    terminal.set_audible_bell(False)
+    colors=[palette[k] for k in ('ink','accent','moss','focus','muted','accent','moss','muted')]*2
+    terminal.set_colors(color(palette['ink']),color(palette['chalk']),list(map(color,colors)))
+    terminal.set_color_cursor(color(palette['accent']))
+    terminal.set_color_highlight(color(palette['selected']))
+    terminal.set_name('rez-terminal')
+    sc=Gtk.ScrolledWindow()
+    sc.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+    sc.add(terminal);window.add(sc)
+    sc.set_margin_start(16);sc.set_margin_end(16);sc.set_margin_top(12);sc.set_margin_bottom(12)
+    terminal.connect('child-exited',lambda *_:window.destroy())
+    def keyboard(w,e):
+        mods=Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.SHIFT_MASK
+        if e.state & mods != mods:return False
+        key=Gdk.keyval_to_lower(e.keyval)
+        if key==Gdk.KEY_c:w.copy_clipboard_format(Vte.Format.TEXT)
+        elif key==Gdk.KEY_v:w.paste_clipboard()
+        else:return False
+        return True
+    terminal.connect('key-press-event',keyboard)
+    def launched(term,pid,error,*_):
+        if error is not None:
+            window.destroy();console_fallback()
+    terminal.spawn_async(Vte.PtyFlags.DEFAULT,str(Path.home()),[str(CLI),'shell'],None,
+                         GLib.SpawnFlags.DEFAULT,None,None,5000,None,launched,None)
+    terminal.grab_focus()
+    return terminal
+
+class Manager(Gtk.Application):
+    def __init__(self,mode='phone'):
+        super().__init__(application_id='io.github.dshrezver2004.'+mode.title(),flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.mode=mode
+        self.panel=None;self.busy=False;self.revision=0;self.reading=False;self.current={};self.nics=None;self.items=None;self.syncing=False
+        self.details={};self.switch={};self.dirty=False;self.content_height=None
+    def do_command_line(self,command):
+        self.startup_error='--startup-error' in command.get_arguments()
+        self.activate()
+        return 0
+    def do_activate(self):
+        if self.panel:self.panel.present();return
+        appearance()
+        title={'phone':'手机连接','direct':'模型直连','cli':'CLI'}[self.mode]
+        self.panel=Gtk.ApplicationWindow(application=self,title=TITLE+' · '+title)
+        self.panel.set_position(Gtk.WindowPosition.CENTER)
+        self.panel.set_icon_from_file(str(CLIENT/'app.png'))
+        self.panel.connect('destroy',lambda *_:self.quit())
+        head=Gtk.HeaderBar(show_close_button=True)
+        head.set_decoration_layout(':minimize,maximize,close')
+        head.set_custom_title(Gtk.Label())
+        brand=Gtk.Box(spacing=8)
+        scale=self.panel.get_scale_factor()
+        skull=GdkPixbuf.Pixbuf.new_from_file_at_scale(str(CLIENT.parent/'brand/welcome.png'),24*scale,24*scale,True)
+        item(brand,Gtk.Image.new_from_surface(Gdk.cairo_surface_create_from_pixbuf(skull,scale,None)))
+        item(brand,label(title,'rez-title'))
+        head.pack_start(brand)
+        self.panel.set_titlebar(head)
+        self.panel.set_title(TITLE+" · "+title)
+        screen=Gdk.Display.get_default()
+        monitor=screen.get_primary_monitor() or screen.get_monitor(0)
+        work=monitor.get_workarea()
+        ww,wh=work.width or 1024,work.height or 768
+        if self.mode=='cli':
+            self.panel.set_default_size(min(640,max(300,ww-48)),min(254,max(150,wh-100)))
+            try:self.terminal=console(self.panel)
+            except (ImportError,ValueError,OSError,TypeError,AttributeError,GLib.Error):
+                self.panel.destroy();console_fallback();return
+            self.panel.show_all();self.panel.present();return
+        self.height_limit=max(126,wh-110)
+        self.width=min(448 if self.mode=='phone' else 384,max(316,ww-36))
+        self.panel.set_default_size(self.width,-1)
+        sc=Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER,Gtk.PolicyType.AUTOMATIC)
+        sc.set_max_content_height(self.height_limit)
+        sc.set_propagate_natural_height(True)
+        self.box=stack(12);self.box.set_name('rez-panel');self.box.set_valign(Gtk.Align.CENTER)
+        self.panel.add(sc);sc.add(self.box)
+        self.error=item(self.box,label('','rez-error'));self.error.set_no_show_all(True)
+        self.recover=item(self.box,button('打开 CLI',console_fallback));self.recover.set_no_show_all(True)
+        pid=DIRECT if self.mode=='direct' else PHONE
+        line=item(self.box,Gtk.Box(spacing=9))
+        item(line,Gtk.Image.new_from_file(str(art('globe' if pid==DIRECT else 'remote-connection',True))))
+        self.details[pid]=item(line,label(''),True)
+        toggle=self.switch[pid]=item(line,Gtk.Switch())
+        toggle.set_valign(Gtk.Align.CENTER)
+        toggle.get_accessible().set_name(title);toggle.connect('notify::active',lambda *_:self.change(pid))
+        item(self.box,Gtk.Separator())
+        line=item(self.box,Gtk.Box(spacing=12))
+        if pid==DIRECT:
+            item(line,label('网络接口','rez-item'),True)
+            self.nic=item(line,Gtk.ComboBoxText());self.nic.get_accessible().set_name('网络接口')
+            self.nic.connect('changed',lambda *_:self.change(DIRECT))
+        else:
+            item(line,label('连接方式','rez-item'),True)
+            self.channel=item(line,Gtk.ComboBoxText())
+            for k,v in [('both','局域网与蓝牙'),('lan','局域网'),('bluetooth','蓝牙'),('https','私有 HTTPS'),('all','局域网、蓝牙与私有 HTTPS'),('relay','局域网、蓝牙与自建中继')]:
+                self.channel.append(k,v)
+            self.channel.get_accessible().set_name('连接方式')
+            self.channel.connect('changed',self.channel_changed)
+            self.address=item(self.box,Gtk.Entry())
+            self.address.set_no_show_all(True)
+            self.address.set_placeholder_text('https://…');self.address.get_accessible().set_name('连接地址')
+            self.address.connect('changed',self.edited)
+            self.address.connect('activate',lambda *_:self.change(PHONE))
+            self.address.connect('focus-out-event',self.blur)
+            self.access=item(self.box,stack(12))
+            secret=item(self.access,Gtk.Box(spacing=8))
+            self.gutter=item(secret,Gtk.Box(),True)
+            field=self.field=item(secret,Gtk.Box(),True);field.set_name('rez-secret')
+            self.password=item(field,Gtk.Entry(),True)
+            self.eye=item(field,button('',self.visibility))
+            self.eye.set_name('rez-eye')
+            self.visibility(False)
+            self.password.connect('changed',lambda w:self.visibility(False) if not w.get_text() else None)
+            self.panel.connect('focus-out-event',lambda *_:self.visibility(False))
+            self.password.set_visibility(False);self.password.set_max_length(256)
+            self.password.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+            self.password.set_placeholder_text('连接密码');self.password.get_accessible().set_name('连接密码')
+            self.password.connect('activate',lambda *_:self.rotate())
+            self.password.connect('copy-clipboard',lambda w:w.stop_emission_by_name('copy-clipboard'))
+            self.password.connect('cut-clipboard',lambda w:w.stop_emission_by_name('cut-clipboard'))
+            self.rotate_button=item(secret,button('设置密码',lambda:self.edit_secret(True)))
+            self.confirm=item(secret,button('确定',self.rotate))
+            self.cancel=item(secret,button('取消',lambda:self.edit_secret(False)))
+            self.problem=item(self.access,label('','rez-error'));self.problem.set_no_show_all(True)
+            self.pinrow=item(self.access,stack(3))
+            line=item(self.pinrow,Gtk.Box(spacing=8))
+            item(line,label('连接指纹','rez-item'),True)
+            self.export=item(line,button('导出连接信息',self.export_profile))
+            self.export.set_name('rez-text')
+            self.pin=item(self.pinrow,label('','rez-pin'));self.pin.set_selectable(True)
+            item(self.access,Gtk.Separator())
+            self.space=item(self.access,stack(8))
+        self.box.set_sensitive(False)
+        self.panel.show_all()
+        if self.mode=='phone':self.access.hide();self.edit_secret(False)
+        self.panel.present();self.refresh()
+        GLib.timeout_add_seconds(4,self.refresh)
+    def fit(self):
+        if not self.panel.get_mapped() or self.panel.is_maximized():return False
+        width=self.panel.get_size()[0]
+        height=min(self.height_limit,self.box.get_preferred_height_for_width(width)[1])
+        if self.content_height!=height:
+            self.panel.resize(width,height)
+            self.content_height=height
+        return False
+    def channel_changed(self,*_):
+        external=self.channel.get_active_id() in ('https','all','relay')
+        self.address.set_visible(external);GLib.idle_add(self.fit)
+        if self.syncing or self.busy or not self.current:return
+        if external and not self.address.get_text().strip():
+            self.dirty=True;self.address.grab_focus();return
+        self.change(PHONE)
+    def edited(self,*_):
+        if not self.syncing:self.dirty=True
+    def blur(self,*_):
+        if self.dirty and self.panel.is_active():GLib.idle_add(self.commit_address)
+        return False
+    def commit_address(self):
+        if self.dirty and not self.busy and not self.syncing:self.change(PHONE)
+        return False
+    def message(self,text):
+        self.error.set_text(text);self.error.set_visible(bool(text));GLib.idle_add(self.fit)
+    def ask(self,text):
+        d=Gtk.MessageDialog(transient_for=self.panel,modal=True,message_type=Gtk.MessageType.QUESTION,
+                          buttons=Gtk.ButtonsType.OK_CANCEL,text=text)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        result=d.run();d.destroy();return result==Gtk.ResponseType.OK
+    def change(self,pid):
+        if self.syncing or self.busy or not self.current:return
+        enabled=self.switch[pid].get_active()
+        prev=self.current[pid]
+        value=self.address.get_text().strip() if pid==PHONE else self.nic.get_active_id()
+        mode=self.channel.get_active_id() if pid==PHONE else None
+        external=mode in ('https','all','relay')
+        if pid==PHONE and not external:value=''
+        if pid==PHONE and enabled and external and not value:
+            self.syncing=True;self.switch[pid].set_active(False);self.syncing=False
+            self.address.grab_focus();self.message('请先填写连接地址。');return
+        if pid==PHONE and enabled and external and (not prev['enabled'] or value!=prev.get('private_https_root') or mode!=prev.get('links','https')):
+            self.busy=True
+            yes=self.ask('允许主动连接此自建 HTTPS 中继？' if mode=='relay' else '仅允许已授权的设备接入。确认此私有 HTTPS 地址已限制访问？')
+            self.busy=False
+            if not yes:self.dirty=False;self.refresh();return
+        if pid==PHONE:self.dirty=False
+        self.act(lambda:api.save(pid,prev,value,enabled,True,mode))
+    def act(self,task):
+        if self.busy:return
+        self.revision+=1;self.busy=True;self.box.set_sensitive(False);self.message('')
+        def done(v):
+            self.busy=False
+            if isinstance(v,dict) and 'remaining' in v and self.mode=='phone':
+                self.syncing=True
+                try:self.render(dict(self.last_view,grants=v['remaining']))
+                finally:self.syncing=False;self.box.set_sensitive(True);GLib.idle_add(self.fit)
+            if isinstance(v,Exception):self.message(str(v) if isinstance(v,api.ctl.Refused) else '操作未确认，请核对当前状态。')
+            if isinstance(v,dict) and v.get('done') is False:self.message('当前授权已变化。')
+            self.refresh()
+        background(task,done)
+    def refresh(self,*_):
+        if self.busy or self.reading:return True
+        self.reading=True;rev=self.revision
+        def done(data):
+            self.reading=False
+            if rev!=self.revision:
+                if not self.busy:self.refresh()
+                return
+            if isinstance(data,Exception):
+                self.box.set_sensitive(True);self.message('本机设置暂时无法读取。');self.recover.show()
+                return
+            self.syncing=True
+            try:self.render(data)
+            finally:self.syncing=False;self.box.set_sensitive(True);GLib.idle_add(self.fit)
+        background(api.view,done)
+        return True
+    def render(self,data):
+        self.last_view=data;self.current=cfg=data['cfg'];live=data['live'];e=data['evidence']
+        self.recover.set_visible(not live)
+        mode=cfg[PHONE].get('links','https' if cfg[PHONE].get('private_https_root') else 'both')
+        radio=data.get('nearby',{})
+        if self.mode=='phone':
+            if not self.dirty:
+                self.channel.set_active_id(mode)
+                self.address.set_visible(mode in ('https','all','relay'))
+                if not self.address.has_focus():self.address.set_text(cfg[PHONE].get('private_https_root',''))
+            fingerprint=radio.get('pin','')[:32].upper()
+            self.pinrow.set_visible(bool(fingerprint and live and live[PHONE]['enabled'] and mode!='https' and live[PHONE]==cfg[PHONE]))
+            self.export.set_visible(self.pinrow.get_visible() and bool(data.get('owner',{}).get('hostId')) and data['configured'])
+            self.pin.set_text(' '.join(fingerprint[i:i+4] for i in range(0,len(fingerprint),4)))
+        else:
+            nic=cfg[DIRECT].get('interface','auto')
+            if self.nics!=(data['nics'],nic):
+                self.nics=(data['nics'],nic);self.nic.remove_all();self.nic.append('auto','自动')
+                for name,up in data['nics'].items():self.nic.append(name,name+('' if up else ' · 离线'))
+                if nic!='auto' and nic not in data['nics']:self.nic.append(nic,nic+' · 不可用')
+            self.nic.set_active_id(nic)
+        for pid in self.switch:
+            self.switch[pid].set_active(cfg[pid]['enabled'])
+            if not live:msg='本机服务暂时不可用。'
+            elif live[pid]!=cfg[pid]:msg='等待空闲后应用' if data['pending'] else '配置尚未生效'
+            elif not cfg[pid]['enabled']:msg='已关闭'
+            elif pid==PHONE:
+                parts=[]
+                if mode in ('both','all','lan','relay'):
+                    ip='、'.join(x['address'] for x in radio.get('lan',[]))
+                    parts.append('局域网 '+(ip or '暂不可用'))
+                if mode in ('both','all','bluetooth','relay'):parts.append('蓝牙已就绪' if radio.get('bluetooth') else '蓝牙暂不可用')
+                if mode in ('https','all'):parts.append('私有 HTTPS')
+                if mode=='relay':parts.append('中继已连接' if radio.get('relay') else '中继未连接')
+                if not data['configured']:parts.append('请设置连接密码')
+                msg=data['error'] or ('证书不可用' if radio.get('error') else ' · '.join(parts))
+            else:
+                out=e.get('observed_interface') or data['selected']
+                msg={'bound-tls':'近期已通过绑定网卡验证 DeepSeek TLS','dns':'域名解析失败','binding-tcp':'网卡绑定或连接失败',
+                     'tls':'TLS 验证失败'}.get(e['exit'],'等待模型连接验证' if out else '无可用网卡')
+                if out:msg=out+' · '+msg
+            self.details[pid].set_text(msg)
+        if self.mode=='direct':return
+        active=bool(live and live[PHONE]['enabled'] and live[PHONE]==cfg[PHONE])
+        self.access.set_visible(active)
+        if not active:self.edit_secret(False)
+        state=(active,[(g['device'],g.get('id'),g['known'],g.get('label'),g.get('permit',True)) for g in data['grants']])
+        if state==self.items:return
+        self.items=state
+        for w in self.space.get_children():w.destroy()
+        if not active:return
+        line=item(self.space,Gtk.Box(spacing=6))
+        item(line,label('设备空间','rez-item'),True)
+        if not data['grants']:item(line,label('暂无设备'))
+        for g in data['grants']:
+            line=item(self.space,Gtk.Box(spacing=6))
+            name=g.get('label') or '手机 · '+g['known'][-6:]
+            if g.get('label') and sum(x.get('label')==name for x in data['grants'])>1:name+=' · '+g['known'][-4:]
+            item(line,Gtk.Image.new_from_icon_name('phone-symbolic',Gtk.IconSize.BUTTON))
+            title=item(line,label(name+(' · 接管中' if 'sid' in g else '')),True)
+            title.set_ellipsize(Pango.EllipsizeMode.END);title.set_width_chars(6);title.set_max_width_chars(16)
+            title.set_tooltip_text(name)
+
+            if 'sid' in g:item(line,button('结束接管',lambda g=g:self.act(lambda:api.command('release',g['device'],lease=g['id'],sid=g['sid']))))
+            if g.get('permit',True):item(line,button('撤销许可',lambda g=g:self.act(lambda:api.command('unpermit',g['device']))))
+            item(line,button('解除配对',lambda g=g:self.act(lambda:api.command('revoke',g['device'])))).set_name('rez-remove')
+        self.space.set_name('rez-devices')
+        self.space.show_all()
+    def export_profile(self):
+        if self.busy:return
+        dialog=Gtk.FileChooserNative.new('导出连接信息',self.panel,Gtk.FileChooserAction.SAVE,'导出','取消')
+        dialog.set_local_only(True)
+        dialog.set_current_name('DSHReZ-'+self.pin.get_text().split()[-1]+'.json')
+        try:
+            if dialog.run()!=Gtk.ResponseType.ACCEPT:return
+            path=dialog.get_filename()
+        finally:dialog.destroy()
+        if path:self.act(lambda:api.command('export',path))
+    def visibility(self,show=None):
+        if show is None:show=not self.password.get_visibility()
+        self.password.set_visibility(show)
+        title='隐藏连接密码' if show else '显示连接密码'
+        self.eye.set_tooltip_text(title); self.eye.get_accessible().set_name(title)
+        self.eye.set_image(Gtk.Image.new_from_file(str(art('eye-off' if show else 'eye'))))
+        self.eye.set_always_show_image(True)
+        return False
+    def edit_secret(self,editing):
+        self.password.set_text('');self.visibility(False);self.problem.hide()
+        self.gutter.set_visible(not editing);self.rotate_button.set_visible(not editing)
+        for widget in (self.field,self.confirm,self.cancel):widget.set_visible(editing)
+        if editing:self.password.grab_focus()
+        GLib.idle_add(self.fit)
+    def rotate(self):
+        if self.busy or not self.field.get_visible():return
+        value=self.password.get_text();self.visibility(False)
+        self.revision+=1;self.busy=True;self.box.set_sensitive(False);self.problem.hide()
+        def done(result):
+            self.busy=False;self.box.set_sensitive(True)
+            if isinstance(result,dict) and result.get('done') is True:
+                self.edit_secret(False);self.refresh()
+            else:
+                self.problem.set_text(str(result) if isinstance(result,api.ctl.Refused) else '密码设置未确认。')
+                self.problem.show();self.password.grab_focus();GLib.idle_add(self.fit)
+        background(lambda:api.command('password',entered=value),done)
+if __name__=='__main__':
+    mode='cli' if '--cli' in sys.argv else 'direct' if '--direct' in sys.argv else 'phone'
+    raise SystemExit(Manager(mode).run([TITLE,*sys.argv[1:]]))

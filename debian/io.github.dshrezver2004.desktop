@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DSHReZVer2004
+Comment=Independent desktop client based on DeepSeek Harness
+Comment[zh_CN]=基于 DeepSeek Harness 的非官方本地客户端
+Exec=/usr/bin/dshrezver2004-desktop
+TryExec=/usr/bin/dshrezver2004-desktop
+Icon=dshrezver2004
+Terminal=false
+Categories=Development;
+StartupNotify=true
+StartupWMClass=DSHReZVer2004
+Actions=CLI;
+
+[Desktop Action CLI]
+Name=CLI
+Exec=/usr/bin/x-terminal-emulator -e /usr/bin/dshrezver2004 shell

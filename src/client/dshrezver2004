@@ -1,0 +1,316 @@
+#!/usr/bin/python3 -I
+"""Terminal client for the already managed Web Host; never launches a second writer."""
+from pathlib import Path
+import argparse,fcntl,hashlib,http.client,json,os,re,runpy,sqlite3,subprocess,sys,time,uuid
+
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import control as ctl
+from control import Refused
+
+class Client:
+ def __init__(self,port,cookie,state,guarded=True,expected_pid=None):
+  self.expected_pid=expected_pid
+  self.guarded=guarded
+  self.port=port
+  self.cookie=cookie
+  self.state=Path(state)
+ def verify_owner(self):
+  if self.expected_pid is None:return
+  live=ctl.status(probe=False)
+  if not live['listener_verified'] or live.get('MainPID')!=self.expected_pid:
+   raise Refused('受管 Host 已更换或停止。未继续发送，请先查会话和回执。')
+ def rpc(self,name,params,connection=None):
+  self.verify_owner()
+  rid=str(uuid.uuid4());op=name if '/' in name else 'session/'+name
+  args=params if '/' in name else {'_request' if name=='list' else 'request':params}
+  packet={'type':'client-request','rpcId':rid,'method':op,'payload':{'args':args}}
+  c=connection or http.client.HTTPConnection('127.0.0.1',self.port,timeout=12)
+  try:
+   c.request('POST','/api/'+op,json.dumps(packet),{'Cookie':self.cookie,'Content-Type':'application/json'})
+   response=c.getresponse()
+   if response.status!=200:raise Refused('Host HTTP '+str(response.status)+'，未重试。')
+   obj=json.loads(response.read())
+  finally:
+   if connection is None:c.close()
+  if obj.get('rpcId')!=rid or obj['result'].get('ok') is not True:raise Refused('Host 未确认请求。先查状态，不自动重发。')
+  return obj['result'].get('value')
+ def sessions(self):
+  return self.rpc('list',{})['items']
+ def inspect(self,sid):
+  rows=[s for s in self.sessions() if s['sessionId']==sid]
+  if len(rows)!=1:raise Refused('会话不存在或还未持久化。')
+  row=rows[0]
+  if row.get('formatStatus')=='migration-required':raise Refused('需要先在应用中检查历史格式。')
+  proj=self.rpc('projections',{'sessionId':sid})
+  if not proj or proj.get('kind')!='sequenced':raise Refused('当前无法核实会话序号。')
+  p=self.rpc('page',{'address':{'kind':'session','sessionId':sid},'throughSeq':proj['asOfSeq'],'maxMessages':80})
+  events=[x['event'] for x in p['records'] if x['type']=='event']
+  inbox=proj.get('values',{}).get('inbox')
+  if inbox and 'queues' in inbox:inbox=inbox['queues']
+  pending=not isinstance(inbox,dict) or any(inbox.get(k,None)!=[] for k in ('next-turn','next-step'))
+  live=self.rpc('state',{'sessionId':sid})
+  pending=pending or live.get('pendingInput')!=[] or live.get('running') is not False or live.get('cursor')!=proj['asOfSeq']
+  if live.get('active'):pending=pending or live.get('queue')!=[]
+  boundaries=[x for x in events if x['type'] in ('turn/start','turn/end')]
+  last=boundaries[-1] if boundaries else {}
+  finished=last.get('data',{}).get('reason',{}).get('kind') if last.get('type')=='turn/end' else None
+  busy=row.get('running') is not False or pending or (last and not finished)
+  replies=[]
+  for e in events:
+   if e['type']=='assistant/message':
+    content=e['data']['message']['content']
+    msg=''.join(z.get('text','') for z in content if z['type']=='text')
+    if msg:replies.append(msg)
+  decisions=[x['data'] for x in events if x['type']=='approval/decided']
+  return {'pending':live.get('pendingInput'),'approval_decisions':decisions,'session':sid,'seq':proj['asOfSeq'],'busy':bool(busy),'finish':finished,
+    'last_reply':replies[-1] if replies else None,'cold':not row.get('agentAvailable'),
+    'child':bool(row.get('parentSessionId')),'outcome_unknown':'TOOL_OUTCOME_UNKNOWN' in json.dumps(events)}
+ def submit(self,verb,sid,text,rid,ack=False,cwd=None):
+  if not self.guarded:raise Refused('当前 Host 尚未加载 CLI 互斥保护。请等待空闲后切换到配套版本。')
+  if not re.fullmatch(r'[A-Za-z0-9._-]{6,96}',rid):raise Refused('请求编号应为 6 至 96 位英文、数字、点、短横线或下划线。')
+  if not text.strip():raise Refused('请输入新指令。')
+  if verb=='new':sid='session-rez-'+hashlib.sha256(rid.encode()).hexdigest()[:24]
+  packet=json.dumps([sid,verb,text],ensure_ascii=False).encode()
+  digest=hashlib.sha256(packet).hexdigest()
+  self.state.mkdir(mode=0o700,parents=True,exist_ok=True)
+  with (self.state/'cli.lock').open('a') as lock:
+   fcntl.flock(lock,fcntl.LOCK_EX)
+   db=sqlite3.connect(self.state/'cli.sqlite')
+   try:
+    db.execute('CREATE TABLE IF NOT EXISTS requests (rid TEXT PRIMARY KEY, sid TEXT, digest TEXT, state TEXT)')
+    prior=db.execute('SELECT digest,state FROM requests WHERE rid=?',(rid,)).fetchone()
+    info={'session':sid,'request':rid}
+    if prior:
+     if prior[0]!=digest:raise Refused('相同请求编号对应不同内容，已拒绝。')
+     return dict(info,state=prior[1],duplicate=True)
+    if verb=='new':
+     if any(s['sessionId']==sid for s in self.sessions()):raise Refused('会话已存在，请查询后决定是否接续。')
+    else:
+     if (db.execute("SELECT 1 FROM requests WHERE sid=? AND state='unconfirmed'",(sid,)).fetchone() or (self.state/'emergency.json').exists()) and not (verb=='resume' and ack):
+      raise Refused('历史回执不明。核实外部效果后才能显式接续。')
+     state=self.inspect(sid)
+     cursor=state['seq']
+     if state['child'] or state['busy']:raise Refused('会话忙、队列不空或属于子任务，当前仅可查看。')
+     if state['cold'] or state['finish']!='completed' or state['outcome_unknown']:
+      if verb!='resume' or not ack:raise Refused('先核实历史和外部结果。确认后使用 resume --checked 提交新的接续指令。')
+     if verb=='resume' and not ack:raise Refused('显式接续需要 --checked。')
+    # Commit a reservation before allowing any HTTP side effect. Ambiguous
+    # records remain uncertain forever unless the operator reconciles them.
+    db.execute("INSERT INTO requests VALUES(?,?,?,'unconfirmed')",(rid,sid,digest))
+    db.commit()
+    if verb=='new':
+     # Naming only a cwd makes a Session invisible in the desktop registry.
+     # Reuse the bundled default only when it is inside this profile.
+     default=self.rpc('workspace/initializeDefault',{}) or {}
+     selected=default.get('workspace',{})
+     if selected.get('path')!=str(Path(cwd)/'deepseek-harness/default-workspace'):
+      selected=self.rpc('workspace/create',{'request':{'path':str(cwd)}})['workspace']
+      if selected.get('path')!=str(Path(cwd).resolve()):raise Refused('工作区不匹配，未提交。')
+     created=self.rpc('create',{'sessionId':sid,'workspaceId':selected['workspaceId']})
+     if created.get('sessionId')!=sid:raise Refused('Host 未返回指定会话，已停止。')
+     initial=self.rpc('state',{'sessionId':sid})
+     if initial['running'] or initial['queue']!=[] or initial['pendingInput']!=[]:raise Refused('新会话状态不明，未提交。')
+     cursor=initial['cursor']
+    receipt=self.rpc('prompt',{'sessionId':sid,'requestId':'rez-v1.'+str(cursor)+'.'+rid,'mode':'queue','content':[{'type':'text','text':text}]})
+    if receipt.get('accepted') is not True:raise Refused('没有受理回执，请查询状态。')
+    db.execute("UPDATE requests SET state='accepted' WHERE rid=?",(rid,));db.commit()
+    return dict(info,state='accepted',duplicate=False)
+   finally:db.close()
+
+ def approval(self,sid,event=None,decision=None):
+  state=self.rpc('state',{'sessionId':sid})
+  if 'approval' not in state['pendingInput']:
+   if decision:raise Refused('当前会话没有待审批。')
+   return {'pending':[]}
+  self.verify_owner()
+  node=ctl.ROOT/'bin/node'
+  spec=dict(cookie=self.cookie,port=self.port,sid=sid,event=event,decision=decision)
+  try:
+   output=subprocess.check_output([str(node),str(ctl.ROOT/'client/approval.cjs')],input=json.dumps(spec),text=True,
+                                   timeout=12,stderr=subprocess.DEVNULL,env={'LANG':'C.UTF-8','PATH':'/usr/bin:/bin'})
+   return json.loads(output)
+  except (subprocess.SubprocessError,ValueError):
+   raise Refused('本机事件流已变化或审批暂不可用。未重试，请查看 show 的实际决议。')
+
+def connect(attempts=48):
+ launcher=runpy.run_path(str(Path(__file__).resolve().with_name('open')))
+ for i in range(attempts):
+  try:
+   before=ctl.status()
+   if before.get('host')=='failed':raise Refused('Host 已停止自动恢复。先用 doctor、logs、config check 检查。')
+   if before.get('listener_verified'):
+    cookie=launcher['get_session']()
+    if cookie and ctl.status().get('MainPID')==before.get('MainPID'):
+     guard=ctl.BASE/before['running_release']/'runtime/guard-v1'
+     match=guard.is_file() and guard.read_bytes()==(ctl.ROOT/'runtime/guard-v1').read_bytes()
+     return Client(launcher['PORT'],cookie.split(';')[0],ctl.STATE,match,before['MainPID'])
+  except (OSError,subprocess.SubprocessError,http.client.HTTPException):pass
+  if i<attempts-1:time.sleep(.25)
+ raise Refused('Host 尚未恢复，已停止提交。用 status 或 doctor 核对，不要重复执行。')
+
+def directory(c,remove=None):
+ # rc.4 ties currentDeviceId to this owner connection, not just its cookie.
+ with ctl.exclusive():
+  filename=ctl.STATE/'local-device.json'
+  if not filename.exists():ctl.atomic(filename,{'profile':str(uuid.uuid4())})
+  profile=str(uuid.UUID(ctl.jsonfile(filename)['profile']))
+ conn=http.client.HTTPConnection('127.0.0.1',c.port,timeout=8)
+ try:
+  rpc=lambda op,args:c.rpc('deviceHub/'+op,args,conn)
+  rpc('reportRecognition',{'source':'browser-profile','evidence':profile})
+  info=rpc('list',{})
+  devices=[{k:d.get(k) for k in ('id','kind','secure','states','lastLoginAt')}
+           for d in info['devices'] if d['id']!=info.get('currentDeviceId')]
+  if remove is None:return devices
+  if not info.get('currentDeviceId') or not any(d['id']==remove for d in devices):
+   raise Refused('未找到可解除配对的设备。')
+  c.rpc('rez/mode',{'action':'revoke','device':remove})
+  result=rpc('requestLogout',{'deviceId':remove})
+  if result['status']!='completed':raise Refused('电脑未确认解除配对，请重新查看设备状态。')
+  return {'done':True}
+ finally:conn.close()
+
+def phone(c,args,entered=None):
+ live=ctl.snapshot()
+ if not live or not live['private-entry']['enabled']:raise Refused('手机连接尚未生效。')
+ if args.action=='export':
+  return ctl.export_connection(args.id,live['private-entry'],ctl.nearby(ctl.status(probe=False)),c.rpc('rez/mode',dict(action='password-status')))
+ if args.action=='password-status':return c.rpc('rez/mode',dict(action='password-status'))
+ if args.action=='password':
+  if entered is None:
+   if not sys.stdin.isatty():raise Refused('请在本机终端输入连接密码。')
+   import getpass,warnings
+   with warnings.catch_warnings():
+    warnings.simplefilter('error',getpass.GetPassWarning)
+    entered=getpass.getpass('连接密码 > ')
+  if not isinstance(entered,str) or len(entered)<12 or len(entered.encode())>256 or not entered.strip() or any(not x.isprintable() for x in entered):
+   raise Refused('连接密码至少 12 个字符，最多 256 字节。')
+  result=c.rpc('rez/mode',dict(action='set-password',password=entered))
+  if result.get('reason')=='unchanged':raise Refused('新密码与当前密码相同。')
+  return result
+ if args.action=='devices':return directory(c)
+ if args.action in ('revoke','unpermit','release'):
+  if not args.id or not args.confirm:raise Refused('请指定设备 ID 并明确确认。')
+  if args.action=='revoke':
+   permits=c.rpc('rez/mode',dict(action='permissions'))['items']
+   if any(row['device']==args.id for row in permits):
+    return c.rpc('rez/mode',dict(action='revoke',device=args.id,exact=True))
+   if any(row['id']==args.id for row in directory(c)):return directory(c,args.id)
+   return c.rpc('rez/mode',dict(action='revoke',device=args.id))
+  if args.action=='unpermit':return c.rpc('rez/mode',dict(action='unpermit',device=args.id))
+  return c.rpc('rez/mode',dict(action='release',device=args.id,id=args.lease,sid=args.sid))
+ if args.action=='permissions':return c.rpc('rez/mode',dict(action='permissions'))['items']
+ raise Refused('不支持此设备操作。')
+
+def parse(argv):
+ p=argparse.ArgumentParser(prog='dshrezver2004',description='个人本机 Host 控制台。帮助、检查、回执和恢复不依赖窗口。')
+ p.add_argument('--version',action='version',version=(ctl.ROOT/'VERSION').read_text().strip())
+ sub=p.add_subparsers(dest='command',required=True)
+ for verb in ['help','shell','desktop','version','status','versions','receipts','doctor','logs','config','credential','service','switch','rollback','plugin','phone',
+              'list','show','cancel','approvals','approve','deny','new','send','resume']:
+  a=sub.add_parser(verb)
+  if verb=='doctor':a.add_argument('--network',action='store_true')
+  if verb=='logs':
+   a.add_argument('-n',type=int,default=50)
+   a.add_argument('--export',type=Path)
+  if verb=='credential':a.add_argument('action',choices=['status','set'])
+  if verb=='config':a.add_argument('action',choices=['check','save','restore'])
+  if verb=='service':
+   a.add_argument('action',choices=['start','stop','restart','recover','emergency-stop'])
+   a.add_argument('--idle',action='store_true')
+   a.add_argument('--ack-unknown',action='store_true')
+  if verb=='switch':a.add_argument('release')
+  if verb=='plugin':
+   a.add_argument('id',choices=ctl.PLUGINS)
+   a.add_argument('action',choices=['status','preflight','diagnose','configure','select','enable','disable','reconnect','restore'])
+   a.add_argument('value',nargs='?')
+   a.add_argument('--idle',action='store_true')
+   a.add_argument('--private-confirmed',action='store_true')
+  if verb=='phone':
+   a.add_argument('action',choices=['devices','password','password-status','export','revoke','permissions','unpermit','release'])
+   a.add_argument('id',nargs='?')
+   a.add_argument('--lease')
+   a.add_argument('--sid')
+   a.add_argument('--confirm',action='store_true')
+  if verb in ('show','cancel','approvals','approve','deny','send','resume'):a.add_argument('session')
+  if verb in ('approve','deny'):a.add_argument('event')
+  if verb=='approve':a.add_argument('--once',action='store_true',required=True)
+  if verb in ('new','send','resume'):a.add_argument('--request-id',default=str(uuid.uuid4()))
+  if verb=='resume':a.add_argument('--checked',action='store_true',required=True)
+ args=p.parse_args(argv)
+ if args.command=='help':p.print_help()
+ return args
+
+def execute(a):
+ v=a.command
+ if v=='help':return
+ if v=='version':return {'release':(ctl.ROOT/'VERSION').read_text().strip(),'cli_api':1}
+ if v=='desktop':
+  launcher=ctl.BASE/'current/client/open'
+  if not launcher.is_file():raise Refused('没有找到已安装的桌面入口。')
+  subprocess.Popen([str(launcher)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+  return {'desktop':'requested'}
+ if v=='status':return ctl.status()
+ if v=='versions':return ctl.versions()
+ if v=='receipts':return ctl.receipts()
+ if v=='doctor':return ctl.doctor(connect,a.network)
+ if v=='logs':return ctl.logs(a.n,a.export)
+ if v=='config':return ctl.config_op(a.action,connect)
+ if v=='service':return ctl.service(a.action,connect,a.ack_unknown if a.action=='emergency-stop' else a.idle)
+ if v in ('switch','rollback'):return ctl.select_release('previous' if v=='rollback' else a.release)
+ if v=='plugin':return ctl.plugin_op(a.id,a.action,connect,a.value,a.idle if a.action=='reconnect' else a.private_confirmed)
+ if v=='shell':
+  import shlex
+  if not sys.stdin.isatty():raise Refused('交互模式需要本地终端。')
+  colored=(sys.stdout.isatty() and 'NO_COLOR' not in os.environ and os.environ.get('TERM','dumb')!='dumb'
+           and (ctl.ROOT/'ui-theme/manifest.json').is_file())
+  red,green,reset=('\033[1;31m','\033[32m','\033[0m') if colored else ('','','')
+  print(red+'DSHReZVer2004'+reset+' 本地管理，输入 help 查看命令，exit 离开。')
+  while True:
+   try:
+    words=shlex.split(input(green+'DSHReZVer2004 > '+reset))
+    if words in (['exit'],['quit']):return
+    if words and words!=['shell']:output(parse(words))
+   except (EOFError,KeyboardInterrupt):return
+   except SystemExit:pass
+   except Exception as e:failure(e)
+ c=connect()
+ if v=='credential':
+  if a.action=='set':
+   import getpass
+   if not sys.stdin.isatty():raise Refused('只能在本机交互终端录入密钥。')
+   import termios,warnings
+   termios.tcgetattr(sys.stdin.fileno())
+   with warnings.catch_warnings():
+    warnings.simplefilter('error',getpass.GetPassWarning)
+    secret=getpass.getpass('本机保存模型密钥 > ')
+   if not secret.strip():raise Refused('空值已拒绝。')
+   c.rpc('credentials/set',{'ref':'DEEPSEEK_API_KEY','value':secret})
+  flag=c.rpc('credentials/describe',{'refs':['DEEPSEEK_API_KEY']})
+  return {'configured':flag['DEEPSEEK_API_KEY']['configured'] is True}
+ if v=='phone':return phone(c,a)
+ if v=='list':return [{k:s.get(k) for k in ['sessionId','running','agentAvailable','updatedAt']} for s in c.sessions()]
+ if v=='show':return c.inspect(a.session)
+ if v=='cancel':
+  if not c.rpc('state',{'sessionId':a.session})['running']:raise Refused('没有正在运行的任务。')
+  return dict(c.rpc('cancel',{'sessionId':a.session}),pending_queue_retained=True)
+ if v in ('approvals','approve','deny'):
+  return c.approval(a.session,getattr(a,'event',None),{'approve':'allowed-once','deny':'rejected'}.get(v))
+ print('request_id='+a.request_id,file=sys.stderr,flush=True)
+ prompt=input('新指令 > ') if sys.stdin.isatty() else sys.stdin.read()
+ return c.submit(v,getattr(a,'session',None),prompt,a.request_id,getattr(a,'checked',False),ctl.DATA/'workspace')
+
+def output(args):
+ value=execute(args)
+ if value is not None:print(json.dumps(value,ensure_ascii=False,indent=2))
+
+def failure(e):
+ print(str(e) if isinstance(e,Refused) else '操作未确认，未重试。请核对 status、doctor 和 receipts。'+type(e).__name__,file=sys.stderr)
+
+if __name__=='__main__':
+ os.umask(0o077)
+ try:output(parse(sys.argv[1:]))
+ except Exception as error:
+  failure(error)
+  raise SystemExit(2)

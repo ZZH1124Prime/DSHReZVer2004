@@ -1,0 +1,626 @@
+// Private-entry v2, pinned to rc.4. The signed pairing cookie is only an
+// admission identity. No owner token, unrestricted invocation or forwarding.
+import {AsyncLocalStorage} from 'node:async_hooks'
+import {randomUUID,createHash,randomBytes,scrypt,timingSafeEqual} from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import {hostname} from 'node:os'
+import {publish,readPrivate} from './posix-state.mjs'
+let identity
+function hostId(){
+  if(!identity){
+    const file=path.join(process.env.DSH_HOME,'rez-mobile-host.v1')
+    let id
+    try{id=readPrivate(file,36).toString()}
+    catch(e){
+      if(e.code!=='ENOENT')throw e
+      publish(file,randomUUID())
+      id=readPrivate(file,36).toString()
+    }
+    requireThat(uuid(id))
+    identity=id
+  }
+  return identity
+}
+function capabilities(d){
+  const canTakeover=permitted(d.device)
+  if(canTakeover&&!d.challenge)d.challenge=randomUUID()
+  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,features:['installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','model','title'],
+    ...(process.env.DSHREZ_LINKS?{transport:{version:1,mode:process.env.DSHREZ_LINKS}}:{}),
+    ...(process.env.DSHREZ_RELAY?{relay:process.env.DSHREZ_RELAY}:{}),
+    canTakeover,challenge:canTakeover?d.challenge:undefined}
+}
+const phones=new WeakMap(), local=new WeakSet(), devices=new Map(), inCall=new AsyncLocalStorage()
+const uuid=x=>typeof x==='string'&&/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x)
+const validId=x=>typeof x==='string'&&/^[\w.-]{1,160}$/.test(x)
+const integer=x=>Number.isSafeInteger(x)&&x>=-1
+const shape=(v,...keys)=>v&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k))
+function requireThat(ok){if(!ok)throw new Error('private admission refused')}
+const ok=value=>({ok:true,value})
+const denied=()=>({ok:false,error:{code:'gateway/interactions-forbidden',message:'Private action unavailable',details:{}}})
+const routes=new Set(JSON.parse(fs.readFileSync(new URL('transport.json',import.meta.url))).routes)
+export const mobile=peer=>phones.has(peer)
+export const desktop=peer=>local.add(peer)
+export function allowed(r){
+  const path=new URL(r.url).pathname
+  return r.transport==='upgrade'?path==='/api/remote.mux':
+    r.method==='POST'&&path.startsWith('/api/')&&routes.has(path.slice(5))&&Number(r.headers['content-length']??0)<=262144
+}
+function closeStreams(d){
+  for(const l of d.connections)for(const socket of l.upgrades.keys())socket.destroy()
+  d.streams.clear()
+}
+function end(d){
+  d.challenge=null
+  clearTimeout(d.timer)
+  d.grant=null
+  closeStreams(d)
+}
+export function revoke(fingerprint){
+  const d=devices.get(fingerprint)
+  if(!d)return
+  devices.delete(fingerprint)
+  d.revoked=true;end(d);d.receipts.clear()
+}
+export function pair(login){
+  const key=login.fingerprint
+  let d=devices.get(key)
+  if(!d){
+    for(const [id,x] of devices)if(!x.connections.size&&!x.grant&&Date.now()-x.last>900000)revoke(id)
+    requireThat(devices.size<512)
+    d={visible:new Set(),issued:new Set(),connections:new Set(),streams:new Map(),receipts:new Map(),counter:0,opens:0,reset:0,last:Date.now(),grants:0,window:0}
+    requireThat(uuid(login.device.id))
+    d.device=login.device.id
+    devices.set(key,d)
+  }
+  requireThat(d.device===login.device.id)
+  if(uuid(login.device.lastKnownDeviceId))identify(login.fingerprint,login.device.lastKnownDeviceId)
+  phones.set(login.peer,d);d.connections.add(login)
+  login.peer.signal.addEventListener('abort',()=>d.connections.delete(login),{once:true})
+}
+function current(d){
+  const g=d.grant
+  if(g&&(Date.now()>=g.expires||Date.now()>=g.presentUntil))end(d)
+  return d.grant
+}
+function clock(d){
+  clearTimeout(d.timer)
+  const g=d.grant
+  if(g)d.timer=setTimeout(()=>{if(current(d))clock(d)},Math.max(10,Math.min(g.expires,g.presentUntil)-Date.now())).unref()
+}
+function limit(d,stream=false){
+  const t=d.last=Date.now()
+  if(t>d.reset){d.counter=0;d.opens=0;d.reset=t+10000}
+  requireThat(!d.revoked&&++d.counter<=400&&(!stream||++d.opens<=28))
+}
+function active(d,sid,id){
+  const g=current(d)
+  return !d.revoked&&g?.accepted&&g.sid===sid&&g.id===id
+}
+// Final synchronous checks run immediately adjacent to rc.4's mutations.
+export function guard(agent,setting=false){
+  requireThat(Date.now()>=maintenanceUntil)
+  const op=inCall.getStore()
+  if(!op)return false
+  requireThat(!op.signal.aborted&&!op.peer.signal.aborted&&!op.d.revoked&&op.sid===String(agent.id))
+  if(op.id)requireThat(active(op.d,op.sid,op.id))
+  if(setting)requireThat(op.id&&Date.now()<op.until&&agent.status==='idle'&&
+    agent.session.seq-1===op.seq&&!agent.inbox.nextTurn.length&&!agent.inbox.nextStep.length)
+  return true
+}
+function event(e){
+  const {type,seq,data}=e
+  let safe={}
+  if(type==='user/message'||type==='assistant/message'){
+    const user=type==='user/message'
+    if(user&&data.source?.kind!=='user')return {type:'other',seq}
+    const blocks=(user?data:data.message)?.content??[]
+    const content=blocks.filter(x=>x.type==='text'||(!user&&x.type==='reasoning')).map(({type,text})=>({type,text}))
+    safe=user?{source:{kind:'user',rpcId:data.source.rpcId},content}:{message:{content}}
+  }else if(type==='turn/end')safe={reason:{kind:data.reason?.kind}}
+  else if(type.startsWith('tool/'))safe={unknown:JSON.stringify(data)?.includes('TOOL_OUTCOME_UNKNOWN')?'TOOL_OUTCOME_UNKNOWN':undefined}
+  else if(type==='approval/decided'){
+    // Only a durable decision is a receipt. Never forward tool input or actor data.
+    if(data?.outcome==='allowed-once'||data?.outcome==='rejected')safe={outcome:data.outcome}
+  }else if(type!=='turn/start')return {type:'other',seq}
+  return {type,seq,data:safe}
+}
+function title(v){return typeof v?.title==='string'?v.title:''}
+function pending(arr){return Array.isArray(arr)?arr.map(()=>true):[true]}
+function safeResult(method,v){
+  switch(method){
+    case 'deviceHub/reportRecognition':return {}
+    case 'session/list':return {items:v.items.filter(x=>!x.parentSessionId).map(x=>({
+      sessionId:x.sessionId,updatedAt:x.updatedAt,running:x.running,formatStatus:x.formatStatus,
+      agentAvailable:x.agentAvailable,projections:{values:{title:title(x.projections?.values)}}}))}
+    case 'session/projections':{
+      const boxes=v.values?.inbox?.queues??v.values?.inbox
+      return {kind:v.kind,asOfSeq:v.asOfSeq,values:{inbox:{'next-turn':pending(boxes?.['next-turn']),'next-step':pending(boxes?.['next-step'])}}}
+    }
+    case 'session/page':return {hasMore:v.hasMore,records:v.records.filter(r=>r.type==='event').map(r=>({type:'event',event:event(r.event)}))}
+    case 'session/state':return {cursor:v.cursor,running:v.running,active:v.active,queue:pending(v.queue),
+      pendingInput:v.pendingInput.map(p=>({kind:JSON.stringify(p).includes('approval')?'approval':'pending'}))}
+    case 'session/prompt':case 'session/cancel':return {accepted:v.accepted===true}
+    default:throw new Error('private action unavailable')
+  }
+}
+function address(a){return shape(a,'kind','sessionId')&&a.kind==='session'&&validId(a.sessionId)}
+function pageLimit(n){return Number.isInteger(n)&&n>=1&&n<=220}
+function check(method,args){
+  if(method==='deviceHub/reportRecognition'){
+    requireThat(shape(args,'source','evidence')&&args.source==='browser-profile'&&uuid(args.evidence));return
+  }
+  if(method==='session/list'){requireThat(shape(args,'_request')&&shape(args._request));return}
+  requireThat(shape(args,'request'))
+  const r=args.request
+  if(method==='session/page'){
+    requireThat((shape(r,'address','throughSeq','maxMessages')||(shape(r,'address','throughSeq','maxMessages','beforeSeq')&&integer(r.beforeSeq)&&r.beforeSeq>=0))&&address(r.address)&&integer(r.throughSeq)&&pageLimit(r.maxMessages))
+    return r.address.sessionId
+  }
+  requireThat(validId(r?.sessionId))
+  if(method==='session/prompt'){
+    requireThat(shape(r,'sessionId','requestId','content','mode')&&r.mode==='queue'&&typeof r.requestId==='string'&&
+      /^rez-v1\.-?\d{1,16}\.android-/.test(r.requestId)&&uuid(r.requestId.split('.android-')[1])&&r.requestId.endsWith(r.requestId.split('.android-')[1])&&r.requestId.length<80&&
+      Array.isArray(r.content)&&r.content.length===1&&shape(r.content[0],'type','text')&&r.content[0].type==='text'&&
+      typeof r.content[0].text==='string'&&r.content[0].text.trim()&&r.content[0].text.length<=32000)
+  }else requireThat(['session/state','session/projections','session/cancel'].includes(method)&&shape(r,'sessionId'))
+  return r.sessionId
+}
+function validTicket(d,sid,ticket){
+  if(ticket!==undefined||current(d)?.accepted)requireThat(uuid(ticket)&&active(d,sid,ticket))
+}
+function streamAllowed(d,sid){return d.streams.has(sid)&&(!current(d)?.accepted||d.grant.sid===sid)}
+export function approveFrame(peer,frame){
+  const d=phones.get(peer)
+  return !d||(!d.revoked&&d.visible.has(frame.agentId)&&frame.event==='approval/request'&&streamAllowed(d,frame.agentId))
+}
+function publicFrame(f){
+  if(f.type==='event')return {type:'event',event:event(f.event)}
+  if(f.type==='snapshot'){
+    const a=f.assistantStream?.activeAttempt
+    const stream=a?.stream?.filter(x=>['text-chunks','reasoning-chunks'].includes(x.type)).map(({type,texts})=>({type,texts}))
+    return {type:f.type,cursor:f.cursor,assistantStream:{revision:f.assistantStream?.revision,
+      activeAttempt:a?{attemptId:a.attemptId,nextIndex:a.nextIndex,stream}:undefined}}
+  }
+  if(f.type==='assistant-stream'){
+    const {type,revision,attemptId,index,chunk,outcome}=f.frame
+    return {type:f.type,frame:{type,revision,attemptId,index,outcome:{kind:outcome?.kind},chunk:
+      ['text-delta','reasoning-delta'].includes(chunk?.type)?{type:chunk.type,text:chunk.text}:{type:'other'}}}
+  }
+  if(f.type==='ready')return {type:'ready',clientId:f.clientId}
+  if(f.type==='cancel')return {type:'cancel',eventId:f.eventId}
+  if(f.type==='waterfall'&&f.event==='approval/request'){
+    const {toolName,reason,displayReason,callId}=f.request
+    return {type:f.type,event:f.event,agentId:f.agentId,eventId:f.eventId,
+      request:{toolName,reason,callId,displayReason:{zh:displayReason?.zh}}}
+  }
+}
+export async function* stream(peer,endpoint,payload,open){
+  const d=phones.get(peer)
+  limit(d,true)
+  requireThat(shape(payload,'args')||shape(payload,'args','ticket'))
+  let sid
+  if(endpoint==='session/follow'){
+    const r=payload.args?.request
+    requireThat(shape(payload.args,'request')&&shape(r,'address','assistantStream','maxMessages')&&address(r.address)&&
+      r.assistantStream===true&&pageLimit(r.maxMessages))
+    sid=r.address.sessionId;requireThat(d.visible.has(sid));validTicket(d,sid,payload.ticket)
+    requireThat(d.streams.size<4&&(d.streams.get(sid)??0)<3)
+    d.streams.set(sid,1+(d.streams.get(sid)??0))
+  }else requireThat(endpoint==='$events'&&shape(payload.args))
+  try{
+    const source=await open({args:payload.args})
+    for await(const frame of source){
+      if(d.revoked||peer.signal.aborted)break
+      if(sid){requireThat(d.visible.has(sid));validTicket(d,sid,payload.ticket)}
+      if(frame.type==='waterfall'&&!approveFrame(peer,frame))continue
+      const clean=publicFrame(frame)
+      if(clean)yield clean
+    }
+  }catch{throw new Error('Private stream closed')}
+  finally{
+    if(sid&&d.streams.has(sid)){
+      const n=d.streams.get(sid)-1
+      if(n)d.streams.set(sid,n);else d.streams.delete(sid)
+    }
+  }
+}
+// One private-entry policy. Existing signed device cookies are the only session credentials.
+// A legacy list of permitted IDs is not proof that a connection password was verified.
+let policy,maintenanceUntil=0,rotating=false,checking=0,failures=0,blockedUntil=0
+const challenges=new Map()
+const policyFile=()=>path.join(process.env.DSH_HOME,'rez-private-permits.v1.json')
+function directory(){
+  if(policy)return policy
+  let raw
+  try{raw=JSON.parse(readPrivate(policyFile()).toString())}
+  catch(e){if(e.code!=='ENOENT')throw e}
+  if(raw===undefined||Array.isArray(raw))return policy={entries:new Map()}
+  requireThat(raw.v===2&&raw.host===hostId()&&uuid(raw.epoch)&&/^[\da-f]{32}$/.test(raw.salt)&&/^[\da-f]{64}$/.test(raw.digest))
+  requireThat(Array.isArray(raw.entries)&&raw.entries.every(row=>Array.isArray(row)&&row.length===2&&uuid(row[0])&&uuid(row[1]?.known)&&typeof row[1]?.permit==='boolean'))
+  return policy={...raw,entries:new Map(raw.entries)}
+}
+function persist(next){
+  publish(policyFile(),JSON.stringify({...next,entries:[...next.entries]}),()=>{policy=next})
+}
+function change(fn){
+  const current=directory(),entries=new Map(current.entries)
+  requireThat(current.epoch)
+  fn(entries);persist({...current,entries})
+}
+const permitted=id=>directory().entries.get(id)?.permit===true
+export function admit(device){
+  try{return uuid(device)&&directory().entries.has(device)}catch{return false}
+}
+function verifyLength(value){
+  return typeof value==='string'&&[...value].length>=12&&Buffer.byteLength(value)<=256&&value.trim().length>0&&!/[\p{Cc}\p{Cs}]/u.test(value)
+}
+function derive(value,salt){
+  return new Promise((resolve,reject)=>scrypt(value,Buffer.from(salt,'hex'),32,
+    {N:131072,r:8,p:1,maxmem:192*1024*1024},(err,key)=>err?reject(err):resolve(key)))
+}
+async function rotate(a){
+  requireThat(shape(a,'action','password')&&verifyLength(a.password)&&!rotating)
+  rotating=true
+  try{
+    const previous=directory(),salt=randomBytes(16).toString('hex'),key=await derive(a.password,salt)
+    try{
+      if(previous.digest){
+        const old=await derive(a.password,previous.salt)
+        try{if(timingSafeEqual(old,Buffer.from(previous.digest,'hex')))return {done:false,reason:'unchanged'}}
+        finally{old.fill(0)}
+      }
+      const next={v:2,host:hostId(),epoch:randomUUID(),salt,digest:key.toString('hex'),entries:new Map()}
+      // The durable allowlist and password change in a single atomic rename. No await to admission cutoff.
+      try{persist(next)}finally{
+        if(policy===next){
+          challenges.clear();failures=blockedUntil=0
+          for(const id of [...devices.keys()])revoke(id)
+        }
+      }
+      return {done:true}
+    }finally{key.fill(0)}
+  }finally{rotating=false}
+}
+// Native adapters also use this one internal authority and the same admission policy. The original
+// web server remains loopback. No URL credentials, previous login renewal or browser QR route.
+export function privateOrigin(host,advertised){
+  try{
+    const origin=process.env.DSHREZ_PRIVATE_ORIGIN
+    return Boolean(origin&&new URL(advertised).origin===origin&&typeof host==='string'&&!/[\s/@?#\\]/u.test(host)&&new URL('https://'+host).origin===origin&&new URL(origin).protocol==='https:')
+  }catch{return false}
+}
+export async function authenticate(operation,input,issue,alive){
+  const rejected={code:403,status:'denied'},busy={code:429,status:'slow-down'}
+  const current=directory(),now=Date.now()
+  if(!current.epoch)return {code:409,status:'password-unset'}
+  if(rotating||now<blockedUntil)return busy
+  if(operation==='request'&&shape(input,'method')&&input.method==='password-v1'){
+    for(const [id,until] of challenges)if(now>=until)challenges.delete(id)
+    if(challenges.size>=48)return busy
+    const challenge=randomUUID()
+    challenges.set(challenge,now+45000)
+    return {code:200,status:'challenge',hostId:current.host,challenge,method:'password-v1'}
+  }
+  if(operation!=='status'||!shape(input,'method','hostId','challenge','password')||
+     input.method!=='password-v1'||input.hostId!==current.host||!uuid(input.challenge))return rejected
+  const until=challenges.get(input.challenge)
+  challenges.delete(input.challenge)
+  if(!until||now>=until)return rejected
+  if(checking>=2)return busy
+  checking++
+  try{
+    let valid=false
+    if(verifyLength(input.password)){
+      const key=await derive(input.password,current.salt)
+      try{valid=timingSafeEqual(key,Buffer.from(current.digest,'hex'))}finally{key.fill(0)}
+    }
+    if(!alive()||rotating||directory().epoch!==current.epoch||Date.now()>=until)return rejected
+    if(!valid){
+      if(++failures>=5)blockedUntil=Date.now()+Math.min(300000,15000*2**Math.min(5,failures-5))
+      return rejected
+    }
+    const {device,cookie}=await issue()
+    if(!alive()||!cookie||!uuid(device)||directory().epoch!==current.epoch||rotating||Date.now()>=until)return rejected
+    change(entries=>{
+      requireThat(entries.size<512&&!entries.has(device))
+      entries.set(device,{known:device,permit:true})
+    })
+    failures=blockedUntil=0
+    return {code:200,status:'completed',hostId:current.host,deviceId:device,cookie}
+  }finally{checking--}
+}
+// Recognition aliases can only be used to revoke, never to authorize.
+export function identify(fingerprint,known){
+  const d=devices.get(fingerprint)
+  if(d&&uuid(known)&&admit(d.device)&&directory().entries.get(d.device).known!==known)
+    change(m=>m.set(d.device,{...m.get(d.device),known}))
+}
+function localControl(a){
+  const {action,id}=a
+  if(action==='resume'){requireThat(shape(a,'action'));maintenanceUntil=0;return {done:true}}
+  if(action==='maintenance'){
+    requireThat(shape(a,'action')&&Date.now()>=maintenanceUntil)
+    if([...devices.values()].some(d=>current(d)||d.creating))return {ready:false}
+    maintenanceUntil=Date.now()+12000
+    return {ready:true}
+  }
+  if(action==='set-password')return rotate(a)
+  if(action==='password-status'){
+    requireThat(shape(a,'action'))
+    return {configured:Boolean(directory().epoch),hostId:hostId()}
+  }
+  if(action==='permissions'){
+    requireThat(shape(a,'action'))
+    const items=[]
+    for(const [device,{known,permit,label}] of directory().entries){
+      const g=[...devices.values()].filter(d=>d.device===device).map(current).find(Boolean)
+      items.push({device,known,permit,...(label?{label}:{}),...(g?{sid:g.sid,id:g.id,expires:g.expires}:{})})
+    }
+    return {items}
+  }
+  if(action==='release'){
+    requireThat(shape(a,'action','device','id','sid')&&uuid(a.device)&&uuid(id)&&validId(a.sid))
+    const d=[...devices.values()].find(d=>d.device===a.device&&active(d,a.sid,id))
+    if(d)end(d)
+    return {done:Boolean(d)}
+  }
+  requireThat(['revoke','unpermit'].includes(action)&&(shape(a,'action','device')||(a.exact===true&&shape(a,'action','device','exact')))&&uuid(a.device))
+  const matching=[...directory().entries].filter(([device,row])=>device===a.device||(!a.exact&&row.known===a.device))
+  if(matching.length)change(m=>{for(const [id,row] of matching){
+    if(action==='revoke')m.delete(id)
+    else m.set(id,{...row,permit:false})
+  }})
+  for(const [id,d] of devices)if(matching.some(([key])=>d.device===key)){
+    if(action==='revoke')revoke(id);else end(d)
+  }
+  return {done:true}
+}
+function renew(d,g){
+  requireThat(current(d)===g&&permitted(d.device)&&!d.revoked)
+  g.expires=g.presentUntil=Date.now()+90000
+  clock(d)
+}
+function option(provider,model){
+  return createHash('sha256').update(JSON.stringify([provider,model])).digest('hex').slice(0,24)
+}
+async function catalog(call){
+  const groups=(await call('models/catalog',{})).groups
+  return groups.flatMap(g=>g.models.map(m=>({key:option(g.id,m.id),provider:g.id,model:m.id})))
+    .filter(m=>[m.model,m.provider].every(x=>typeof x==='string'&&/^[a-zA-Z0-9_.-]{1,80}$/.test(x)&&!/^sk-/i.test(x)))
+}
+async function snapshot(call,sid){
+  const p=await call('session/projections',{request:{sessionId:sid}})
+  requireThat(p.kind==='sequenced')
+  const selected=p.values.modelSelection?.next
+  return {sid,seq:p.asOfSeq,title:title(p.values),selected:selected?option(selected.provider,selected.model):''}
+}
+// Same current -> recent policy as ui-workspace/navigation.ts. The private
+// peer can select an existing registry ID, never pass a filesystem path.
+function workspaces(gateway,rows){
+  const items=gateway.ctx.get('workspaceRegistry').list()
+  const updated=new Map(rows.map(row=>[row.sessionId,Number(row.updatedAt)||Date.parse(row.updatedAt)]))
+  let sid='',best=-Infinity,current,recent
+  try{sid=readPrivate(process.env.DSHREZ_DESKTOP_SELECTION,160).toString()}catch{}
+  for(const item of items){
+    if(item.sessionIds.includes(sid))current=item
+    let at=-Infinity
+    for(const id of item.sessionIds)if(updated.has(id)&&Number.isFinite(updated.get(id)))at=Math.max(at,updated.get(id))
+    if(at===-Infinity)at=Date.parse(item.createdAt)
+    if(!recent||at>best){recent=item;best=at}
+  }
+  return {items,selected:current??recent}
+}
+async function mode(a,d,call,peer,signal,gateway){
+  const {action,sid,id}=a
+  if(action==='capabilities'){requireThat(shape(a,'action'));return capabilities(d)}
+  if(action==='installation'){
+    // This opaque, per-host value never grants access or renews a credential.
+    // Only an already admitted signed device may retire its own prior grants.
+    requireThat(shape(a,'action','instance','label')&&uuid(a.instance)&&typeof a.label==='string'&&
+      a.label.length<=60&&a.label.trim().length>0&&!/[\p{Cc}\p{Cf}]/u.test(a.label))
+    const hash=createHash('sha256').update(a.instance).digest('hex')
+    const known=directory().entries.get(d.device)
+    requireThat(known&&!rotating&&(!known.instance||known.instance===hash))
+    if(known.instance===hash&&known.label===a.label)return {done:true}
+    const retired=[]
+    change(rows=>{
+      let permit=known.permit
+      for(const [key,row] of rows)if(key!==d.device&&row.instance===hash){
+        retired.push(key);permit=permit&&row.permit;rows.delete(key)
+      }
+      rows.set(d.device,{...known,instance:hash,label:a.label,permit})
+    })
+    for(const [key,peer] of devices)if(retired.includes(peer.device))revoke(key)
+    if(!permitted(d.device))end(d)
+    return {done:true}
+  }
+  if(action==='workspaces'){
+    requireThat(shape(a,'action')&&!current(d))
+    const {items,selected}=workspaces(gateway,(await call('session/list',{_request:{}})).items)
+    return {selected:selected?.id??'',items:items.map(w=>({id:w.id,title:String(w.title??'').slice(0,100)}))}
+  }
+  if(action==='new'||action==='lookup'){
+    requireThat((shape(a,'action','id')||action==='new'&&shape(a,'action','id','workspaceId')&&
+      uuid(a.workspaceId))&&uuid(id)&&!current(d)&&!d.revoked)
+    const name='session-rez-'+option([capabilities(d).hostId,d.device],id)
+    const rows=(await call('session/list',{_request:{}})).items
+    if(rows.some(x=>x.sessionId===name&&!x.parentSessionId))return {phase:'ready',sid:name}
+    if(action==='lookup')return {phase:'unknown'}
+    if(d.creating||Date.now()<maintenanceUntil||Date.now()<(d.createAfter||0))return {phase:'busy'}
+    d.creating=true;d.createAfter=Date.now()+4000
+    try{
+      const {items,selected}=workspaces(gateway,rows)
+      let workspaceId=a.workspaceId?items.find(w=>w.id===a.workspaceId)?.id:selected?.id
+      if(!workspaceId&&!a.workspaceId&&!items.length&&!rows.length){
+        const initialized=await call('workspace/initializeDefault',{})
+        workspaceId=initialized?.workspace?.workspaceId
+      }
+      if(!workspaceId)return {phase:'missing-workspace'}
+      requireThat(validId(workspaceId)&&!d.revoked&&!signal.aborted&&!peer.signal.aborted&&!current(d)&&Date.now()>=maintenanceUntil)
+      const made=await call('session/create',{request:{sessionId:name,workspaceId}})
+      requireThat(made.sessionId===name)
+      return {phase:'ready',sid:name}
+    }finally{d.creating=false}
+  }
+  requireThat(validId(sid)&&uuid(id))
+  const g=current(d)
+  if(action==='request'){
+    requireThat(shape(a,'action','sid','id','challenge')&&uuid(a.challenge))
+    if(!permitted(d.device))return {phase:'not-authorized'}
+    if(a.challenge!==d.challenge)return {phase:'expired'}
+    if(g||d.creating||Date.now()<maintenanceUntil)return {phase:'busy'}
+    if(Date.now()>d.window){d.grants=0;d.window=Date.now()+60000}
+    requireThat(++d.grants<=5)
+    const list=(await call('session/list',{_request:{}})).items
+    requireThat(list.some(x=>x.sessionId===sid&&!x.parentSessionId)&&!d.revoked&&!signal.aborted&&!peer.signal.aborted)
+    requireThat(permitted(d.device)&&d.challenge===a.challenge&&!d.issued.has(id))
+    if(Date.now()<maintenanceUntil||[...devices.values()].some(x=>current(x)))return {phase:'busy'}
+    d.challenge=null
+    if(d.issued.size>=256)d.issued.delete(d.issued.values().next().value)
+    d.issued.add(id);d.visible.add(sid)
+    const expires=Date.now()+90000
+    d.grant={sid,id,expires,presentUntil:expires,accepted:true}
+    clock(d)
+    return {phase:'active'}
+  }
+  if(action==='exit'){
+    requireThat(shape(a,'action','sid','id'))
+    if(g?.id===id&&g.sid===sid)end(d)
+    return {phase:'released'}
+  }
+  if(action==='receipt'){
+    requireThat(shape(a,'action','sid','id','request')&&uuid(a.request))
+    const list=(await call('session/list',{_request:{}})).items
+    requireThat(list.some(x=>x.sessionId===sid&&!x.parentSessionId))
+    const record=d.receipts.get(a.request)
+    const now=await snapshot(call,sid)
+    return {...now,phase:record?.id===id&&record.sid===sid?record.phase:'unknown'}
+  }
+  requireThat(['sync','status','apply'].includes(action))
+  if(!g||g.sid!==sid||g.id!==id)return {phase:'expired'}
+  if(!g.accepted)return {phase:'pending'}
+  if(action==='sync'){
+    requireThat(shape(a,'action','sid','id'))
+    const choices=(await catalog(call)).map(({key,model,provider})=>({key,label:provider+' · '+model}))
+    const now=await snapshot(call,sid)
+    requireThat(active(d,sid,id)&&!signal.aborted&&!peer.signal.aborted);renew(d,g)
+    return {...now,phase:'active',expires:g.expires,choices}
+  }
+  if(action==='status'){
+    requireThat(shape(a,'action','sid','id'))
+    const now=await snapshot(call,sid)
+    requireThat(active(d,sid,id)&&!signal.aborted&&!peer.signal.aborted);renew(d,g)
+    return {...now,phase:'active',expires:g.expires}
+  }
+  const {request,seq,field,value}=a
+  requireThat(action==='apply'&&shape(a,'action','sid','id','request','seq','field','value')&&uuid(request)&&integer(seq)&&typeof value==='string')
+  requireThat(field==='model'?/^[a-f0-9]{24}$/.test(value):field==='title'&&value.length>0&&value.length<=60&&value===value.trim()&&!/[\p{Cc}\p{Cf}]/u.test(value))
+  const digest=option([sid,id,seq,field],value)
+  const previous=d.receipts.get(request)
+  if(previous){
+    requireThat(previous.digest===digest)
+    return {...await snapshot(call,sid),phase:previous.phase}
+  }
+  if(g.busy||Date.now()<g.cooldown)return {phase:'busy'}
+  requireThat((g.count=(g.count||0)+1)<=40)
+  g.busy=true;g.cooldown=Date.now()+450
+  const receipt={digest,id,sid,phase:'pending'}
+  if(d.receipts.size>=256)d.receipts.delete(d.receipts.keys().next().value)
+  d.receipts.set(request,receipt)
+  try{
+    const before=await snapshot(call,sid)
+    if(before.seq!==seq)return {...before,phase:receipt.phase='conflict'}
+    const target=field==='model'?(await catalog(call)).find(m=>m.key===value):null
+    if(field==='model'&&!target)return {...before,phase:receipt.phase='refused'}
+    requireThat(active(d,sid,id)&&!signal.aborted)
+    const op={d,peer,signal,sid,id,seq,until:Date.now()+8000}
+    const args=target?{sessionId:sid,model:target.model,provider:target.provider}:{sessionId:sid,title:value}
+    await inCall.run(op,()=>call(target?'session/selectModel':'session/rename',{request:args}))
+    const after=await snapshot(call,sid)
+    const applied=(target?after.selected:after.title)===value&&after.seq>=seq
+    receipt.phase=applied?'applied':'conflict'
+    if(!active(d,sid,id))return {phase:'expired'}
+    return {...after,phase:receipt.phase}
+  }catch{
+    receipt.phase='unknown'
+    const now=await snapshot(call,sid)
+    return {...now,phase:'unknown'}
+  }finally{g.busy=false}
+}
+// Backwards compatible windowing for authenticated phone readers. Only pass
+// native request fields to rc.4. Retain the original visibility and ticket gates.
+function mobileCatalog(rows,query) {
+  if(shape(query,'sid')&&validId(query.sid))return {items:rows.filter(r=>r.sessionId===query.sid)}
+  requireThat(shape(query,'count','after','time')&&Number.isInteger(query.count)&&query.count>0&&query.count<=64&&
+    (query.after===''&&query.time===-1||validId(query.after)&&integer(query.time)))
+  const ordered=rows.filter(r=>!query.after||r.updatedAt<query.time||
+    r.updatedAt===query.time&&r.sessionId>query.after)
+  ordered.sort((a,b)=>b.updatedAt-a.updatedAt||(a.sessionId>b.sessionId?1:a.sessionId<b.sessionId?-1:0))
+  return {items:ordered.slice(0,query.count),more:ordered.length>query.count}
+}
+function compactPage(result,view) {
+  // Event numbers in a committed session are immutable. Elide message
+  // text already held by this reader, but always return control events.
+  for(const {event:e} of result.records){
+    if(e.type!=='user/message'&&e.type!=='assistant/message')continue
+    if(view.check||e.seq<=view.since){
+      if(e.type==='user/message')e.data.content=[]
+      else e.data.message.content=[]
+      e.cached=true
+    }
+  }
+  return result
+}
+export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
+  try{
+    requireThat(peer&&!peer.signal.aborted&&!signal.aborted)
+    const d=phones.get(peer)
+    if(!d){
+      requireThat(local.has(peer)&&peer.principal.kind==='owner'&&shape(payload,'args'))
+      return ok(await localControl(payload.args))
+    }
+    limit(d)
+    requireThat(routes.has(endpoint)&&(shape(payload,'args')||shape(payload,'args','ticket')))
+    const a=payload.args
+    const call=async(method,args)=>{
+      const result=await invoke(method,{args})
+      requireThat(result.ok&&!d.revoked)
+      return result.value
+    }
+    if(endpoint==='rez/mode'){
+      requireThat(shape(payload,'args'))
+      return ok(await mode(a,d,call,peer,signal,gateway))
+    }
+    if(endpoint==='$events/result'){
+      requireThat(shape(a,'clientId','eventId','outcome')&&shape(a.outcome,'kind','value')&&a.outcome.kind==='result'&&
+        ['allowed-once','rejected'].includes(a.outcome.value))
+      const client=gateway.remoteEventClients.get(a.clientId)
+      const frame=client?.deliveries.get(a.eventId)?.frame
+      requireThat(client?.peer===peer&&frame&&approveFrame(peer,frame))
+      validTicket(d,frame.agentId,payload.ticket)
+      await call(endpoint,a);return ok({})
+    }
+    const query=endpoint==='session/list'&&shape(a,'_request')&&shape(a._request,'catalog')?a._request.catalog:null
+    const window=endpoint==='session/page'&&shape(a,'request','window')?a.window:null
+    if(window)requireThat(shape(window,'since','check')&&integer(window.since)&&typeof window.check==='boolean')
+    const native=query?{_request:{}}:window?{request:a.request}:a
+    const sid=check(endpoint,native)
+    if(sid)requireThat(d.visible.has(sid))
+    if(sid)validTicket(d,sid,payload.ticket)
+    if(endpoint==='session/prompt'||endpoint==='session/cancel'){
+      if(Date.now()>d.editReset||!d.editReset){d.edits=0;d.editReset=Date.now()+10000}
+      requireThat(++d.edits<=10)
+    }
+    const v=await inCall.run({d,signal,peer,id:payload.ticket,sid},()=>call(endpoint,native))
+    if(sid)validTicket(d,sid,payload.ticket)
+    const safe=safeResult(endpoint,v)
+    if(endpoint==='session/list'){
+      const result=query?mobileCatalog(safe.items,query):safe
+      d.visible=new Set(safe.items.map(x=>x.sessionId))
+      return ok(result)
+    }
+    if(window)return ok(compactPage(safe,window))
+    return ok(safe)
+  }catch{return denied()}
+}

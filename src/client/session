@@ -1,0 +1,19 @@
+#!/usr/bin/python3 -I
+"""Private child pipe to desktop main. Never print authentication material to a terminal."""
+from pathlib import Path
+import os,sys,stat,runpy,json
+sys.dont_write_bytecode=True
+client=Path(__file__).resolve().parent
+sys.path.insert(0,str(client))
+import control
+if __name__=='__main__':
+ if not (stat.S_ISSOCK(os.fstat(1).st_mode) or stat.S_ISFIFO(os.fstat(1).st_mode)):sys.exit(2)
+ state=control.status(probe=False)
+ if not state.get('listener_verified'):sys.exit(3)
+ if (control.STATE/'connections-pending.json').exists():
+  import subprocess
+  subprocess.Popen([sys.executable,'-I',str(client/'connections.py')],stdin=subprocess.DEVNULL,
+      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+ cookie=runpy.run_path(str(client/'open'))['get_session']()
+ if not cookie or control.status(probe=False).get('MainPID')!=state['MainPID']:sys.exit(3)
+ sys.stdout.write(json.dumps({'pid':state['MainPID'],'cookie':cookie.split(';')[0]}))

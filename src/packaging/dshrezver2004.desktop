@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DSHReZVer2004
+Comment=Independent desktop client based on DeepSeek Harness
+Comment[zh_CN]=基于 DeepSeek Harness 的非官方本地客户端
+Exec=/opt/dshrezver2004/client/open
+Icon=/opt/dshrezver2004/client/app.png
+Terminal=false
+Categories=Development;
+StartupNotify=true
+StartupWMClass=DSHReZVer2004

@@ -1,0 +1,17 @@
+[Unit]
+Description=DSHReZVer2004 local Host (unofficial)
+StartLimitIntervalSec=90
+StartLimitBurst=6
+
+[Service]
+Type=simple
+ExecStart=%h/.local/opt/dshrezver2004/current/runtime/host
+UMask=0077
+Restart=on-failure
+RestartSec=4s
+KillMode=control-group
+TimeoutStopSec=20
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

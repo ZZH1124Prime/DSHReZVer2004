@@ -1,0 +1,282 @@
+#!/usr/bin/python3 -I
+"""User-only activation for the system package. dpkg never enters a user's home."""
+import fcntl, hashlib, http.client, json, os, re, runpy, shutil, subprocess, sys, tempfile
+from pathlib import Path
+APP='dshrezver2004'
+SERVICE=APP+'.service'
+LIB=Path(__file__).resolve().parent
+PREFIX=LIB.parents[2]
+SOURCE=LIB/'payload'
+UNIT=PREFIX/'usr/lib/systemd/user'/SERVICE
+MENU=PREFIX/'usr/share/applications/io.github.dshrezver2004.desktop'
+HOME=Path.home()
+BASE=HOME/'.local/opt'/APP
+STATE=HOME/'.local/state'/APP
+LOCAL=HOME/'.config/systemd/user'/SERVICE
+WANTS=LOCAL.parent/'default.target.wants'/SERVICE
+CLI=HOME/'.local/bin'/APP
+LEGACY='0.3.0-rc.4-z1.1'
+PROOF={
+ 'manifest.sha256':'ea92d1350ad48407421acc54f81c7170de758e6676ad0114686504e50332e3b6',
+ 'client/open':'e415b135d928d9a0a1c89085b0fbd9f9cc85036f87d6f664b8f8c18065b65cc5',
+ 'runtime/host':'2e72f1ced2b3b56720664c18b901f3146b3caa0e265216e7e27a98472f963c6f',
+ 'packaging/dshrezver2004.desktop':'6c02cf0ed201433efd44485c326e64ae4f56bc472eb164fd95ed902b9cd28e8d',
+ 'packaging/dshrezver2004.service':'6ee49b6b58df07a35034b5419647d7c42e19854f469b37eabdaae0d29adf0ada'}
+class Conflict(Exception):pass
+def check(test,path):
+    if not test:raise Conflict('未更改无法确认归属的文件，请先核对 '+str(path))
+def exists(path):return path.exists() or path.is_symlink()
+def owned(path):
+    return path.parent.resolve()==path.parent and path.lstat().st_uid==os.getuid()
+def file(path):
+    check(owned(path) and path.is_file() and not path.is_symlink(),path)
+    return path.read_bytes()
+def folder(path):
+    path.mkdir(parents=True,mode=0o700,exist_ok=True)
+    check(owned(path) and path.is_dir() and path.resolve()==path,path)
+def symlink(path,target):
+    with tempfile.TemporaryDirectory(dir=path.parent,prefix='.rez-link-') as tmp:
+        link=Path(tmp)/'link'
+        link.symlink_to(target);os.replace(link,path)
+def version():
+    v=(SOURCE/'VERSION').read_text().strip()
+    check(re.fullmatch('[0-9][a-zA-Z0-9._+-]{1,80}',v),SOURCE/'VERSION')
+    return v
+def known(path):
+    if not exists(path):return None
+    check(owned(path) and path.is_symlink(),path)
+    v=os.readlink(path)
+    check(re.fullmatch('[0-9][a-zA-Z0-9._+-]{1,80}',v),path)
+    release=BASE/v
+    check(owned(release) and release.resolve()==release and file(release/'VERSION').decode().strip()==v,path)
+    if v==LEGACY:
+        for name,expected in PROOF.items():
+            check(hashlib.sha256(file(release/name)).hexdigest()==expected,release/name)
+    else:
+        check(file(release/'deb-managed').decode().strip()==v,path)
+    return v
+def legacy_files(prior):
+    """Only the exact former personal package is eligible. Never glob or touch trials."""
+    old=BASE/LEGACY
+    result=[]
+    if exists(LOCAL):
+        check(prior==LEGACY and file(LOCAL)==file(old/'packaging'/SERVICE),LOCAL)
+        result.append(LOCAL)
+    if exists(WANTS):
+        check(owned(WANTS) and WANTS.is_symlink(),WANTS)
+        if os.readlink(WANTS)!=str(UNIT):
+            check(prior==LEGACY and LOCAL in result and os.readlink(WANTS)==str(LOCAL),WANTS)
+            result.append(WANTS)
+    if prior==LEGACY:
+        expected=file(old/'packaging'/(APP+'.desktop')).replace(b'/opt/dshrezver2004/',os.fsencode(BASE/'current')+b'/')
+        desktop=HOME/'Desktop'
+        if shutil.which('xdg-user-dir'):
+            value=subprocess.check_output(['xdg-user-dir','DESKTOP'],text=True).strip()
+            if value:desktop=Path(value)
+        paths=[HOME/'.local/share/applications'/(APP+'.desktop')]
+        if desktop!=HOME and HOME in desktop.parents and desktop.resolve()==desktop:
+            paths.append(desktop/'DSHReZVer2004.desktop')
+        for path in paths:
+            if exists(path) and owned(path) and path.is_file() and not path.is_symlink() and path.stat().st_size==len(expected) and file(path)==expected:
+                result.append(path)
+    if exists(CLI):
+        check(owned(CLI) and CLI.is_symlink() and os.readlink(CLI) in
+              (str(BASE/'manager/client'/APP),str(BASE/'current/client'/APP)) and CLI.resolve().is_file(),CLI)
+        result.append(CLI)
+    return result
+def snapshot(release):
+    target=BASE/release
+    manifest=(SOURCE/'manifest.sha256').read_bytes()
+    if exists(target):
+        check(target.is_dir() and target.resolve()==target and owned(target) and file(target/'manifest.sha256')==manifest,target)
+    else:
+        with tempfile.TemporaryDirectory(dir=BASE,prefix='.apt-') as td:
+            tmp=Path(td)/'payload'
+            subprocess.run(['/bin/cp','-a','--reflink=auto',str(SOURCE),str(tmp)],check=True)
+            check((tmp/'manifest.sha256').read_bytes()==manifest and (tmp/'VERSION').read_text().strip()==release,tmp)
+            subprocess.run(['/usr/bin/sha256sum','--quiet','-c','manifest.sha256'],cwd=tmp,check=True)
+            check((SOURCE/'manifest.sha256').read_bytes()==manifest,SOURCE)
+            tmp.rename(target)
+    return target
+def prepare():
+    folder(BASE);folder(STATE)
+    with (STATE/'apt-activation.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        prior=known(BASE/'current')
+        manager=known(BASE/'manager')
+        release=version()
+        if manager==release and prior and not exists(LOCAL):
+            return False
+        previous=known(BASE/'previous')
+        old=legacy_files(prior)
+        snapshot(release)
+        # A local update only replaces launch metadata. Persistent data and old runtimes stay put.
+        actions=[]
+        if manager!=release:
+            if prior and prior!=release:actions.append((BASE/'previous',prior))
+            actions.extend([(BASE/'current',release),(BASE/'manager',release)])
+        if WANTS in old or (not exists(WANTS) and prior is None):
+            folder(WANTS.parent)
+            actions.append((WANTS,str(UNIT)))
+        for path in old:
+            if path.name=='DSHReZVer2004.desktop':actions.append((path,str(MENU)))
+        backup=Path(tempfile.mkdtemp(dir=STATE,prefix='apt-migration-'))
+        original={}
+        saved=[]
+        for p in old+[p for p,_ in actions]:
+            original[str(p.relative_to(HOME))]=os.readlink(p) if p.is_symlink() else 'file' if p.exists() else None
+        (backup/'before.json').write_text(json.dumps(original,indent=2))
+        written=[]
+        try:
+            for p in old:
+                dest=backup/p.relative_to(HOME)
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                p.rename(dest);saved.append((p,dest))
+            for p,target in actions:
+                symlink(p,target);written.append(p)
+        except Exception:
+            for p in reversed(written):
+                before=original[str(p.relative_to(HOME))]
+                if before in (None,'file'):p.unlink()
+                else:symlink(p,before)
+            for p,dest in reversed(saved):os.replace(dest,p)
+            raise
+        return True
+def alert(message):
+    print(message,file=sys.stderr)
+    if (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')) and shutil.which('notify-send'):
+        subprocess.run(['notify-send','DSHReZVer2004',message],check=False)
+def detached(args):
+    # Re-enter the installed desktop symlink in a new session, before the
+    # potentially slow snapshot copy. Keep all diagnostics in a private file.
+    directory=Path(os.environ.get('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid())))/APP
+    folder(directory)
+    check(not directory.stat().st_mode&0o077,directory)
+    with tempfile.NamedTemporaryFile(dir=directory,prefix='.launch-',delete=False) as output:
+        log=directory/'desktop.log'
+        if log.is_file() and not log.is_symlink():
+            os.replace(log,directory/'desktop.previous.log')
+        os.replace(output.name,log)
+        subprocess.Popen([str(PREFIX/'usr/bin'/(APP+'-desktop')),'--foreground',*args],
+                         cwd=HOME,stdin=subprocess.DEVNULL,stdout=output,stderr=output,
+                         start_new_session=True,close_fds=True)
+    return 0
+
+def desktop_handoff():
+    """On an explicit GUI launch, don't redirect to the obsolete tray shell.
+    The background Host, tools and CLI have separate lifetimes.
+    """
+    import platform,select,signal,socket
+    lock=STATE/'desktop/SingletonLock'
+    if not lock.is_symlink() or not owned(lock):return
+    owner,_,number=os.readlink(lock).rpartition('-')
+    if owner!=socket.gethostname() or not number.isdigit() or not 1<int(number)<2**31:return
+    pid=int(number)
+    target=(BASE/'current').resolve()
+    def revision(folder):
+        m=re.fullmatch(r'0[.]3[.]0-rc[.]4-z1[.]5[.]([0-9]+)',folder.name)
+        return int(m[1]) if m else 0
+    proc=Path('/proc')/number
+    def previous():
+        try:
+            exe=Path(os.readlink(proc/'exe'))
+            old=exe.parent.parent
+            if (old.parent!=BASE or exe!=old/'electron/electron' or proc.stat().st_uid!=os.getuid()
+                 or not 0<revision(old)<revision(target) or old.resolve()!=old or not owned(old)
+                 or file(old/'deb-managed').decode().strip()!=old.name
+                 or os.readlink(lock)!=owner+'-'+number):return False
+            # Electron's Linux process title may join its original argv into
+            # one string. Require the exact main process, never a helper.
+            title=(proc/'cmdline').read_bytes().rstrip(b'\0').replace(b'\0',b' ')
+            return title==os.fsencode(str(exe)+' '+str(old/'client/main.cjs'))
+        except (OSError,Conflict,ValueError):return False
+    if not previous():return
+    # Ubuntu 20.04 ships Python 3.8 without pidfd wrappers. On Linux amd64
+    # use the same kernel handles so a recycled PID can never be signalled.
+    fd=-1
+    try:
+        if hasattr(os,'pidfd_open') and hasattr(signal,'pidfd_send_signal'):
+            fd=os.pidfd_open(pid)
+            def request_exit():signal.pidfd_send_signal(fd,signal.SIGTERM)
+        elif platform.machine()=='x86_64':
+            import ctypes
+            libc=ctypes.CDLL(None,use_errno=True)
+            fd=libc.syscall(434,pid,0)
+            def request_exit():
+                if libc.syscall(424,fd,signal.SIGTERM,None,0)!=0:raise OSError()
+        if fd<0:raise OSError()
+        if not previous():return
+        watcher=select.poll();watcher.register(fd,select.POLLIN)
+        request_exit()
+        if not watcher.poll(5000):raise OSError()
+    except OSError:
+        if previous():raise Conflict('请从托盘退出旧版桌面，再打开 DSHReZVer2004。')
+    finally:
+        if fd>=0:os.close(fd)
+
+def refresh_host():
+    # Only touch an identified previous release. Never force-stop a busy,
+    # unverified or starting process. A later menu activation rechecks it.
+    target=(BASE/'current').resolve(strict=True)
+    cli=runpy.run_path(str(SOURCE/'client'/APP))
+    ctl=cli['ctl']
+    with ctl.exclusive():
+        live=ctl.status()
+        prior=live.get('running_release')
+        if not prior or prior==target.name or live.get('host')!='active':return
+        if live.get('http')!=401 or not live.get('listener_verified'):return
+        if not (BASE/prior/'deb-managed').is_file() and prior!=LEGACY:return
+        try:
+            ctl.validate(ctl.configs(),target)
+            ctl.not_busy(cli['connect'])
+        except (ctl.Refused,ValueError,OSError,http.client.HTTPException,subprocess.SubprocessError):
+            print('已保留当前 Host，下一次打开时重新检查空闲状态。',file=sys.stderr)
+            return
+        if (BASE/'current').resolve()!=target or ctl.status(False).get('MainPID')!=live['MainPID']:return
+        ctl.system('restart')
+
+def main():
+    if os.geteuid()==0:raise SystemExit('请使用桌面用户启动，无需 sudo。')
+    os.umask(0o077)
+    name=Path(sys.argv[0]).name
+    args=sys.argv[1:]
+    host=name=='launch' and args==['host']
+    gui=name==APP+'-desktop' or name==APP and args[:1]==['desktop']
+    if gui and name==APP:args=args[1:]
+    if gui and args==['--gpu-check']:
+        # Exercise the packaged main process and normal GPU policy in a disposable profile.
+        with tempfile.TemporaryDirectory(prefix='rez-graphics-') as td:
+            env={k:v for k,v in os.environ.items() if not k.startswith(('NODE_','ELECTRON_','DEEPSEEK_'))}
+            env.setdefault('XAUTHORITY',str(HOME/'.Xauthority'))
+            env.update(HOME=td,XDG_CONFIG_HOME=td+'/.config',XDG_CACHE_HOME=td+'/.cache')
+            (Path(td)/'.local/state'/APP/'desktop').mkdir(parents=True)
+            return subprocess.call([str(SOURCE/'electron/electron'),str(SOURCE/'client/main.cjs'),'--gpu-check'],env=env)
+    if name==APP and args in (['--help'],['help'],['--version'],['version']):
+        os.execv(str(SOURCE/'client'/APP),[APP,*args])
+    if not host and not gui and name!=APP:raise SystemExit(2)
+    try:
+        if gui and '--foreground' not in args and '--check' not in args:
+            return detached([a for a in args if a=='--browser'])
+        changed=prepare()
+        if host:
+            exe=BASE/'current/runtime/host'
+            os.execv(str(exe),[str(exe)])
+        if changed or gui:
+            subprocess.run(['systemctl','--user','daemon-reload'],timeout=25,check=True)
+        if gui or (args and args[0]=='service'):
+            fragment=subprocess.check_output(['systemctl','--user','show',SERVICE,'-p','FragmentPath','--value'],text=True,timeout=8).strip()
+            check(fragment and Path(fragment).resolve()==UNIT.resolve(),fragment or SERVICE)
+        if gui:
+            if '--check' not in args:
+                if '--browser' not in args:desktop_handoff()
+                refresh_host()
+            exe=BASE/'current/client/open'
+            os.execv(str(exe),[str(exe),*([a for a in args if a in ('--check','--browser')])])
+        exe=BASE/'manager/client'/APP
+        os.execv(str(exe),[APP,*args])
+    except (OSError,subprocess.SubprocessError,Conflict) as e:
+        message=str(e) if isinstance(e,Conflict) else '启动未完成，请检查用户服务和可用磁盘空间。'
+        if gui:alert(message)
+        else:print(message,file=sys.stderr)
+        return 1
+if __name__=='__main__':raise SystemExit(main())

@@ -1,0 +1,40 @@
+{
+  "theme": "stone",
+  "api": 1,
+  "upstream": "0.3.0-rc.4",
+  "title": "DSHReZVer2004",
+  "icons": {
+    "application": "app-256.png",
+    "tray": "tray-24.png",
+    "sidebar": "sidebar.png",
+    "welcome": "welcome.png"
+  },
+  "palette": {
+    "ink": "#302e2d",
+    "muted": "#64615d",
+    "chalk": "#fbfaf8",
+    "edge": "#d8d5d1",
+    "accent": "#9f3023",
+    "focus": "#94402e",
+    "moss": "#506356",
+    "stone": "#f0eee9",
+    "paper": "#fffefc",
+    "selected": "#e6e1d9",
+    "highlight": "#ffffff",
+    "shadow": "#c8c3b9"
+  },
+  "dark": {
+    "ink": "#f1efeb",
+    "muted": "#c0bcb6",
+    "chalk": "#292827",
+    "edge": "#57534e",
+    "accent": "#ff9e89",
+    "focus": "#ec9985",
+    "moss": "#aec3af",
+    "stone": "#211f1e",
+    "paper": "#353330",
+    "selected": "#494641",
+    "highlight": "#544f49",
+    "shadow": "#181715"
+  }
+}

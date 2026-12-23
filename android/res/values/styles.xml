@@ -1,0 +1,12 @@
+<resources>
+    <style name="Stone" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@color/stone_stone</item>
+        <item name="android:statusBarColor">@color/stone_stone</item>
+        <item name="android:navigationBarColor">@color/stone_stone</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/stone_accent</item>
+        <item name="android:colorControlActivated">@color/stone_accent</item>
+    </style>
+</resources>

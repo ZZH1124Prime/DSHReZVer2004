@@ -1,0 +1,16 @@
+DSHReZVer2004 is an independent, unofficial Ubuntu desktop integration.
+It is based on DeepSeek Harness, Copyright (c) 2026 DeepSeek, under MIT.
+No endorsement or affiliation with DeepSeek is implied.
+Upstream source https://github.com/deepseek-ai/deepseek-harness
+Tag dsh-v0.3.0-rc.4 at 22a53e17f6b4c38096bfa655da76c46f2f9887b3.
+The package includes the original notices, the Node.js license, pnpm
+and distributed dependencies with their respective licenses.
+Changes include per-user packaging, optional plug-ins, independent branding
+and privacy controls. Source and deterministic transforms are in this repo.
+The Linux window follows upstream apps/desktop window, caption and tray
+behavior. This build includes Electron 44.11.5, with LICENSE and
+LICENSES.chromium.html in its electron/ directory.
+
+The DSHReZ application mark and single-letter tray icon are project artwork
+selected by the project owner. See brand/SOURCE.md in the installed release.
+They do not signify an upstream endorsement.

@@ -1,0 +1,75 @@
+/* Same stone sidebar, chalk workspace and pressed controls as the desktop.
+ * GTK scales px in logical units. No global GTK theme or font changes. */
+window.background,dialog.background,scrolledwindow,viewport,#rez-panel {
+ color:@ink;background:@chalk;border:0;box-shadow:none;font-size:13px;
+}
+#rez-panel {padding:16px 20px 18px}
+headerbar,headerbar:backdrop{
+ color:@ink;background:@stone;min-height:40px;padding:0 3px 0 14px;
+ border:0;border-bottom:1px solid @edge;box-shadow:none;
+}
+headerbar separator{background:none}
+#rez-title{font-weight:600;font-size:14px;letter-spacing:.15px;color:@ink;text-shadow:0 1px @highlight}
+#rez-item{color:@ink;font-weight:500}
+#rez-detail{color:@muted}
+#rez-pin{font-family:monospace;font-size:12px;color:@muted}
+#rez-error{color:@accent}
+separator{min-height:1px;background:@edge}
+button,combobox button,dialog button,entry{
+ color:@ink;background-image:linear-gradient(145deg,@paper,@chalk 50%,@stone);
+ border:1px solid @edge;border-radius:6px;
+ box-shadow:inset 0 1px @highlight,0 1px 1px alpha(@ink,.06);
+ text-shadow:0 1px @highlight;
+ padding:5px 11px;min-height:20px;transition:none;
+}
+button label,button image,button arrow,modelbutton label{color:inherit}
+button.titlebutton,button.titlebutton:backdrop,#rez-text,#rez-devices button{
+ background:none;border:1px solid transparent;box-shadow:none;padding:2px 5px;color:@ink
+}
+#rez-text{color:@moss;font-size:12px}
+#rez-devices button{font-size:12px}
+#rez-devices #rez-remove{color:@accent}
+button.titlebutton,button.titlebutton:backdrop{padding:0;min-width:30px;min-height:28px;border-radius:5px}
+button:hover,combobox button:hover,button.titlebutton:hover,dialog button:hover,#rez-devices button:hover,#rez-text:hover{
+ color:@accent;background-image:linear-gradient(145deg,@highlight,@chalk 55%,@stone);
+ border-color:@edge;box-shadow:inset 0 1px @highlight,0 1px 2px alpha(@ink,.08)
+}
+button.titlebutton.close:hover{color:@paper;background:#a33426;text-shadow:none}
+button:active,button:checked,combobox button:checked,#rez-text:active,#rez-devices button:active{
+ color:@accent;background:@selected;box-shadow:inset 0 1px 3px alpha(@shadow,.76),inset 0 -1px @highlight
+}
+button:disabled,entry:disabled{color:@muted;background:@stone;opacity:.72;box-shadow:none}
+button:focus,modelbutton:focus,entry:focus{outline:1px solid @focus;outline-offset:1px}
+entry{caret-color:@accent;background:@paper;box-shadow:inset 0 1px 2px alpha(@shadow,.43);padding:5px 10px}
+entry:focus{border-color:@focus;outline:none}
+entry placeholder{color:@muted}
+entry selection{background:@selected;color:@ink}
+menu,menuitem,popover,popover.background{
+ color:@ink;background:@paper;font-size:13px
+}
+popover.background,menu{border:1px solid @edge;border-radius:7px;padding:4px;box-shadow:0 3px 6px alpha(@shadow,.42)}
+menuitem,modelbutton.flat{border:1px solid transparent;border-radius:4px;padding:5px 9px;min-height:18px}
+menuitem:hover,menuitem:selected,modelbutton.flat:hover,modelbutton.flat:focus{
+ background:@selected;color:@accent;border-color:@edge;box-shadow:inset 0 1px @highlight
+}
+#rez-panel switch,#rez-panel switch:backdrop{
+ background:@edge;color:transparent;border:1px solid alpha(@muted,.32);border-radius:11px;
+ min-width:34px;min-height:18px;padding:1px;box-shadow:inset 0 1px 2px alpha(@ink,.12);transition:none
+}
+#rez-panel switch:checked{background:@moss;border-color:@moss}
+#rez-panel switch image{color:transparent;-gtk-icon-shadow:none}
+#rez-panel switch slider{
+ background-image:linear-gradient(150deg,@highlight,@paper);
+ border:1px solid alpha(@muted,.28);border-radius:50%;min-height:15px;min-width:15px;
+ box-shadow:0 1px 2px alpha(@ink,.16);margin:0
+}
+#rez-panel switch:hover{border-color:@muted}
+#rez-panel switch:focus{outline:1px solid @focus;outline-offset:2px}
+#rez-panel switch:disabled{opacity:.55}
+#rez-terminal{padding:13px 16px;background:@chalk;color:@ink}
+#rez-secret{border:1px solid @edge;border-radius:6px;box-shadow:inset 0 1px 2px alpha(@shadow,.4);background:@paper}
+#rez-secret entry,#rez-secret #rez-eye{border:none;background:none;box-shadow:none}
+#rez-secret entry:focus{box-shadow:inset 0 -1px @focus;border-radius:4px 0 0 4px}
+#rez-secret #rez-eye{min-width:22px;padding:3px 5px;margin:1px}
+#rez-secret #rez-eye:hover{background:@stone}
+#rez-secret #rez-eye:active{background:@selected}
