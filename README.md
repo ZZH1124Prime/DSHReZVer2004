@@ -2,7 +2,7 @@
 
 同一仓库维护 Ubuntu 20.04 amd64 桌面端与 Android 8.0+ 手机端。桌面端基于 [DeepSeek Harness 0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4) 开发。项目独立维护，未获上游背书。上游仍为预发布版。请先在无敏感内容的独立工作区验证权限和恢复行为。
 
-**发布文件与源码分开保存。** Ubuntu 20.04 amd64 的正式包为 `dist/ubuntu/dshrezver2004_0.3.0~rc.4+z1.5-24_amd64.deb`，手机包为 `build/android/release/DSHReZVer2004-Android-0.7.12.apk`。两个路径均从项目根目录算起。Git 仓库不包含安装包、签名私钥或个人数据。 [安装和启动](#安装和启动) 使用系统软件安装器或 apt。个性化主题、应用图标、单字 D 托盘和管理界面沿用方刻版。新安装默认准备局域网和蓝牙，设置连接密码后才开放对应的私有入口。已有通道配置保留，模型直连默认关闭。[验收记录与待测项](docs/acceptance.md) 区分系统包验证和此前界面实测。
+**发布文件与源码分开保存。** Ubuntu 20.04 amd64 的正式包为 `dist/ubuntu/dshrezver2004_0.3.0~rc.4+z1.5-25_amd64.deb`，手机包为 `build/android/release/DSHReZVer2004-Android-0.7.13.apk`。两个路径均从项目根目录算起。Git 仓库不包含安装包、签名私钥或个人数据。 [安装和启动](#安装和启动) 使用系统软件安装器或 apt。个性化主题、应用图标、单字 D 托盘和管理界面沿用方刻版。新安装默认准备局域网和蓝牙，设置连接密码后才开放对应的私有入口。已有通道配置保留，模型直连默认关闭。[验收记录与待测项](docs/acceptance.md) 区分系统包验证和此前界面实测。
 
 桌面实现位于 `src/`，Ubuntu 安装规则位于 `debian/`，手机端位于 `android/`。上游核验共用 `scripts/upstream.py`，私有传输契约见 [transport.json](src/plugins/private-entry/transport.json)。配套发布时，DEB、APK 和各自的 SHA256 文件随同一个版本标签分发。只提交源码、资源、锁文件、测试和文档。
 
@@ -30,7 +30,9 @@ bash debian/build.sh
 
 桌面和 Android 的源码校验共用 `scripts/upstream.py`。更新上游时，先核对官方标签、完整提交、npm 版本与包摘要，再对干净的 Linux amd64 依赖树运行 `python3 -I scripts/upstream.py --reference`。逐项复核依赖差异、补丁名称、品牌资源、隐私配置和手机接口后再更新基准摘要。Debian 封装会在最终裁剪后执行 `--payload` 检查，离线封装也使用同一基准。
 
-如果已经准备好固定版本的 build/carved-pkg 暂存树，可以执行 bash debian/build.sh --prepared 离线封装。每次发布先递增 debian/revision 中的整数。已有同版本包时会在重建依赖前退出。系统包构建直接使用准备好的文件树，省去另行压缩旧预览包的步骤。可执行 bash debian/build.sh --upgrade-check 生成下一修订的内部样本，再执行 bash tests/debian/install.sh 用独立数据库测试安装、升级和卸载。内部样本不分发。
+P2P 使用 [iroh-ffi v2.0.0](https://github.com/n0-computer/iroh-ffi/tree/ea9c213ac66d898a4c650c8ae6194ad2a6ed8ccb) 和仓库内的 Cargo.lock。构建机需要 Rust 1.93.0、C/C++ 工具链、binutils 和 pkg-config。Linux 在 Ubuntu 20.04 上由 `scripts/iroh.sh` 从固定提交编译 Node 原生组件，禁用自动端口映射，检查 GLIBC 版本并用包内 Node 试加载。无需用户另外安装 Rust 或手机连接软件。Android 绑定、四种 ABI 的原生库及构建依赖见 [iroh.lock](android/iroh.lock)。手机最低 API 26，原生组件要求 API 24。
+
+如果已经准备好固定版本的 build/carved-pkg 暂存树，可以执行 bash debian/build.sh --prepared 封装。完全离线构建还要保留 build/p2p/iroh-ffi 对应源码和 Cargo 依赖缓存。每次发布先递增 debian/revision 中的整数。已有同版本包时会在重建依赖前退出。系统包构建直接使用准备好的文件树，省去另行压缩旧预览包的步骤。可执行 bash debian/build.sh --upgrade-check 生成下一修订的内部样本，再执行 bash tests/debian/install.sh 用独立数据库测试安装、升级和卸载。内部样本不分发。
 
 主题覆盖侧栏、对话、设置、远程连接、手机登录及配对、本机管理、错误恢复和托盘菜单的操作图标。GNOME 管理原生菜单的背景、文字样式及是否显示图标，程序不会切换系统主题。终端沿用用户字体和背景，只有本地交互 shell 使用标题与提示符配色。NO_COLOR、TERM=dumb、管道和 JSON 输出保留纯文本。界面测试仅创建临时回环 Host 和不可见的隔离渲染器，截图保存在 build/brand-proof。
 
@@ -39,7 +41,7 @@ bash debian/build.sh
 在 Ubuntu 20.04 amd64 桌面上使用「软件安装」打开本地 deb，或在项目根目录执行下列安装命令。只有系统软件包安装需要管理员权限。
 
 ```bash
-sudo apt install ./dist/ubuntu/dshrezver2004_0.3.0~rc.4+z1.5-24_amd64.deb
+sudo apt install ./dist/ubuntu/dshrezver2004_0.3.0~rc.4+z1.5-25_amd64.deb
 ```
 
 安装结束后关闭终端，在应用菜单中打开 **DSHReZVer2004**。安装过程不会打开界面。更新后首次从菜单启动时，会请求已核实的旧版本托盘进程退出，以便加载新版界面。请先保存未发送的草稿。菜单入口自动检查本包的用户服务，旧 Host 空闲时自动切换到新版。正在处理任务、队列不空、存在待审批或无法核实状态时会保留原进程。空闲后再从应用菜单打开即可复查。主动选择回退的版本继续保留。
@@ -96,7 +98,19 @@ app=/usr/bin/dshrezver2004
 
 上面的 sid、event 分别取自 list 和 approvals。发送命令从标准输入读取新指令，返回受理回执。show 查询最近答复和状态。取消只中断当前回合，保留原队列。审批只针对原生 owner 事件流刚交付的指定事件，一次授权或明确拒绝。已失效、别端先决议或无实时事件时不补签。最终以 show 中的 approval_decisions 为准。
 
-CLI 新会话会登记在本地工作区，展开侧栏对应的工作区即可找回。已有旧配置指向本包以外目录时，CLI 只登记自己的隔离工作区，不自动迁移历史。
+本机 CLI 也能浏览历史和调整单个会话。调用方从 `list`、`workspaces` 和 `models` 取得 ID，从 `show` 取得 seq。模型清单不返回凭据。以下命令是各自独立的用法示例。
+
+| 目的 | 命令 |
+| --- | --- |
+| 在已有工作区发起任务 | `new --workspace ID --request-id 独立请求号`，从标准输入读取问题 |
+| 浏览上一页、搜索 | `history SID --limit 20`，用返回的 `--through 序号 --before 序号` 继续翻页。用 `search 关键词 --offset 0 --limit 20` 检索 |
+| 等待变化 | `wait SID --after 序号 --seconds 8`，返回原因、当前序号、执行及待处理状态 |
+| 修改标题或本会话模型 | `rename SID 新标题 --seq 序号`、`model SID 供应商ID 模型ID --seq 序号`，须空闲且序号仍匹配 |
+| 整理会话 | `pin SID`、`unpin SID`、`archive SID`、`unarchive SID` |
+
+这些命令使用本机用户的既有授权。命令行参数可能被保存在终端历史中，请勿将秘密放进标题和搜索词。浏览器 OAuth、图形文件选择和系统授权仍由用户在相应界面完成。向手机授予设备权限不会授予上述本机控制命令。
+
+CLI 未指定工作区的新会话会登记在本地工作区，展开侧栏对应的工作区即可找回。已有旧配置指向本包以外目录时，CLI 只登记自己的隔离工作区，不自动迁移历史。
 
 CLI 读取持久化游标、队列、运行状态和待处理交互。Host 在最后一次同步入队前再次核对游标与空闲状态。会话忙或游标已变更时拒绝提交，GUI 仍保留上游的队列操作。CLI 在发请求前先写入本地回执账本。相同请求号和内容仅查询既有记录，不重发。相同请求号配不同内容会被拒绝。冷会话、历史工具结果未知、上次中断均须核实后以 resume --checked 提交**新的指令**。该保护不能撤销已发生的外部写入，也不等于外部系统保证恰好执行一次。
 
@@ -108,7 +122,7 @@ CLI 读取持久化游标、队列、运行状态和待处理交互。Host 在�
 
 ### Android 独立客户端
 
-Android 8.0 及以上使用原生客户端 0.7.12，versionCode 21。传输前在 APK 所在目录执行 `sha256sum -c DSHReZVer2004-Android-0.7.12.apk.sha256`。保留原应用，直接用系统安装器更新。请先升级桌面至 Ubuntu 修订 24，再更新手机。附件、搜索、分段读取及上一会话完成通知需要新版 Host。沿用 0.5.0 至 0.7.11 的设备目录和历史，已有私有 HTTPS 设置继续工作。已经信任的同一电脑在局域网和蓝牙之间切换时复用已保存的身份。电脑轮换密码、解除配对后需重新认证。证书变化时须重新核实电脑身份。
+Android 8.0 及以上使用原生客户端 0.7.13，versionCode 22。传输前在 APK 所在目录执行 `sha256sum -c DSHReZVer2004-Android-0.7.13.apk.sha256`。保留原应用，直接用系统安装器更新。请先升级桌面至 Ubuntu 修订 25，再更新手机。P2P 与空闲速率采样需要修订 25 的 Host。沿用 0.5.0 至 0.7.12 的设备目录和历史，已有私有 HTTPS 设置继续工作。已经信任的同一电脑在局域网和蓝牙之间切换时复用已保存的身份。电脑轮换密码、解除配对后需重新认证。证书变化时须重新核实电脑身份。
 
 在「设置 → 通知」管理回答完成、后台连接与生成、工具审批三个渠道。Android 13 及以上需允许通知。当前正在查看的会话完成时不另行提醒。离开后，点完成通知可打开对应会话，通知不含问题或回答。工具审批仍须回到会话内操作。
 
@@ -120,7 +134,7 @@ Android 8.0 及以上使用原生客户端 0.7.12，versionCode 21。传输前�
 - **蓝牙重连**　从「菜单 → 设备空间」选择已配对的电脑。等待握手时可以取消、换设备或切到本地。连接失败后自动重试最多三次。已撤销或密码已更改时，重新输入该电脑的连接密码即可，无需清空其他电脑记录。蓝牙关闭或权限被拒绝时，恢复系统蓝牙或对应权限后再点重试。
 - **会话历史**　按设备和工作区的自然日分组，最近活动在前。默认展开手机前 20 条、电脑前 50 条，点击日期栏切换该日展开状态。远程用电脑已有标题，本地只取首条问题的开头，不为标题单独调用模型。每次切换模式进入空白对话，点历史才打开旧会话。打开后从最近几轮开始，向前滚动自动分段加载，独立聊天可用右侧刻度跳转。思考默认折叠，慢连接点开时读取，快连接空闲时可预取一条短内容。
 - **历史搜索**　独立聊天在手机检索本地标题和正文。远程使用电脑已有标题、工作区、会话 ID 和原生会话搜索。原生全文索引未启用时不检索正文，客户端不代为开启索引。搜索结果点开后同样从最近内容开始。
-- **连接质量**　设备空间显示当前通道最近几次有效请求的应用层延时和有效载荷速率。单位为 ms 与十进制 MB/s。页面离开或应用进入后台后停止刷新，不向其他设备发起连接，未取得样本时显示空值。
+- **连接质量**　设备空间显示当前通道最近几次有效请求的应用层延时和有效载荷速率。单位为 ms 与十进制 MB/s。优先使用已有请求。页面前台可见且通道空闲时，最多每 20 秒补测一次 8 KiB 合成载荷。退出页面或进入后台会停止主动采样和刷新。每台电脑按设备身份和地址保留最多 12 条最近读数，过期或离线的值用灰色显示，无样本时显示空值。不会为了测速连接其他电脑或调用模型。
 
 - **独立聊天**。双击右上角白骨进入独立聊天，长按蓝眼回到远程对话。蓝眼表示手机直连模型 API，白骨表示远程电脑。点「独立聊天」或「设置 → 模型与提供商」管理本地模型，默认使用 OpenAI Chat Completions 访问 https://api.deepseek.com 。提供商保存协议、Base URL 和手机 API Key，同一提供商可添加多个模型。新建官方 DeepSeek 模型的上下文和最大输出默认为 1M 和 384K，分别表示 1000000 和 384000。已有配置保留原值。选 Anthropic Messages 时官方地址为 https://api.deepseek.com/anthropic 。自定义地址须使用可信的 HTTPS 服务。换到不同服务地址时需重新输入对应 Key。上下文按 UTF-8 字节保守估算，保留输出预算。支持的官方 DeepSeek 模型会请求思考，返回的公开思考按消息折叠。兼容服务没有返回该内容时不生成占位。仅发送本次输入、主动选择的附件和本地本会话近期完整问答，不发送先前思考、未完成回答或电脑上的数据。独立聊天不执行工具。网络异常保留已生成的片段，由用户主动重试。已到达服务商的调用仍可能产生费用。
 
@@ -132,7 +146,7 @@ Android 8.0 及以上使用原生客户端 0.7.12，versionCode 21。传输前�
 
 「设置 → 加密备份与恢复」可导出当前地址和当前选中模型的提供商配置（不包含整个模型列表），选择后才包含手机 API Key。可读取旧版加密备份。使用至少 12 个字符的口令。恢复时可以逐项选择。配对凭据、聊天记录、设备目录及电脑 API Key 不进入备份，卸载后须重新输入连接密码。
 
-首次从源码构建 Android 前，请先按上文构建桌面版，确保已有对应提交的 upstream 目录。Android 构建使用 JDK 17、Android SDK 35、Build Tools 35.0.0、Gson 2.10.1。可通过 JAVA_HOME 和 ANDROID_HOME 指定工具目录。构建脚本按 `android/components.lock` 从 Maven Central 获取缺少的依赖并核验摘要，不依赖 Gradle 缓存。离线构建可以预先把锁定的 JAR 和 AAR 按原文件名放入 `build/android/components/`。GSON_JAR 仍可显式指定同版本本地文件，摘要必须匹配。运行 bash android/build.sh --unsigned 验证原生界面编译。运行 bash android/check.sh，使用独立回环 TLS、模拟模型和私有接入插件验证流式接续、丢回执、审批及设备撤销。使用双栈回环的机器还可运行 `bash android/check.sh --roam` 检查限速、切换通道和长历史读取，运行 `bash android/check.sh --hosts` 检查多台电脑的会话隔离，运行 `bash android/check.sh --multi` 验证 30 个合成设备的并发接入。
+首次从源码构建 Android 前，请先按上文构建桌面版，确保已有对应提交的 upstream 目录。Android 构建使用 JDK 17、Android SDK 35、Build Tools 35.0.0、Gson 2.10.1。可通过 JAVA_HOME 和 ANDROID_HOME 指定工具目录。构建脚本按 `android/components.lock` 和 `android/iroh.lock` 从 Maven Central 获取缺少的依赖并核验摘要，不依赖 Gradle 缓存。离线构建可以预先把锁定的 JAR 和 AAR 按两个清单分别放入 `build/android/components/` 和 `build/p2p/maven/`。GSON_JAR 仍可显式指定同版本本地文件，摘要必须匹配。运行 bash android/build.sh --unsigned 验证原生界面编译。运行 bash android/check.sh，使用独立回环 TLS、模拟模型和私有接入插件验证流式接续、丢回执、审批及设备撤销。使用双栈回环的机器还可运行 `bash android/check.sh --roam` 检查限速、切换通道和长历史读取，运行 `bash android/check.sh --hosts` 检查多台电脑的会话隔离，运行 `bash android/check.sh --multi` 验证 30 个合成设备的并发接入。执行 `bash android/check.sh --p2p` 会按需编译测试机的 JVM 原生绑定并验证真实 QUIC 连接、登记、撤销及通道回退。执行 `QA_CONSOLE=1 python3 -I android/tests/controlled.py` 可在隔离 Host 验证 CLI 的会话命令。
 
 发布时保留包名 `io.github.dshrezver2004.phone`。0.1.0-test 使用不同测试证书，请从新签名的首包开始安装。在 android/AndroidManifest.xml 明确递增 versionCode 和 versionName 后运行 `android/build.sh --release`。签名文件、口令及已用版本计数保存在用户私有目录，需由所有者安全保管同一份备份。构建仅核对 android/release-cert.sha256 中的公开指纹，缺少签名时停止。发布包位于 build/android/release，不要分发整个构建目录。`android/build.sh --upgrade-check` 使用下一个递增编号生成内部验证副本，也会占用该版本号。使用 `python3 -I android/verify-release.py 旧包路径 新包路径` 校验两个 APK 的清单和签名。此检查不包含真机覆盖安装。
 
@@ -164,7 +178,21 @@ Android 8.0 及以上使用原生客户端 0.7.12，versionCode 21。传输前�
 
 **私有 HTTPS。** 旧通道可继续使用。地址须是有设备访问控制、证书受 Android 信任的私有 HTTPS 根地址。该入口须保留 Host，支持 /pairing/request、/pairing/status、/api/ 下受限请求和 /api/remote.mux 的 WebSocket 升级。禁止记录请求正文、Cookie 或密码。
 
-**可选自建中继。** 跨网且双方都在 NAT 或 CGNAT 后时，需要双方可访问的服务。本项目没有预置外部服务器或账号。两端主动建立出站 WSS，内层仍核对电脑 TLS 证书并使用相同设备权限。一个中继房间服务一台电脑，可并行转发多对独立的内层 TLS 连接。
+**P2P 与跨网。** 更新两端后，让手机先通过受信的蓝牙或局域网连接一次在线电脑。电脑需启用包含局域网的通道并已设置连接密码。手机会经已认证的连接登记专属公钥。打开「设备空间 → ⋯ → 切换通道」，选择「P2P」或「自动选择」。初次绑定和口令轮换后请先使用原有可信通道。P2P 不接受未登记的首次配对。手机私钥保存在设备空间的加密存储，电脑端私钥只保存在本用户的 nearby 目录。请保留这两个身份，勿分享或提交这些文件。
+
+默认 `p2p://direct` 在选中的物理内网 IPv4 上使用 UDP 32086，不使用公共协调服务。原局域网 TLS 仍使用 TCP 32085。地址可达时可以直接连，只有内网地址且双方分处不同 NAT 时，必须先配置双方可达的 **Iroh 兼容协调服务**。普通 WSS 中继不能代替这个服务。自建服务应有正式 HTTPS 证书、HTTPS/WSS 443 和 QUIC 地址发现 UDP 7842，并控制使用者及带宽。启用后，协调方可看到必要的连接元数据，并可能转发加密流量。打洞成功前及对等 UDP 不通时都会用到中继，手机的「P2P」是通道名称，不能证明全程走直连。
+
+仅当已有自己管理的 Iroh 服务时，将示例域名换成实际域名后执行。使用 `p2p://direct` 可恢复无中继模式，使用 `p2p://off` 可单独关闭 P2P。电脑应用配置后，手机需先用可达的既有通道同步新地址，再到外网尝试。
+
+```bash
+app=/usr/bin/dshrezver2004
+"$app" plugin private-entry configure p2p://relay.example.org
+"$app" plugin private-entry enable --private-confirmed
+"$app" plugin private-entry reconnect --idle
+"$app" plugin private-entry status
+```
+
+**原有可选自建 WSS 中继。** 跨网且双方都在 NAT 或 CGNAT 后时，需要双方可访问的服务。本项目没有预置外部服务器或账号。两端主动建立出站 WSS，内层仍核对电脑 TLS 证书并使用相同设备权限。一个中继房间服务一台电脑，可并行转发多对独立的内层 TLS 连接。
 
 1. 在电脑启用附近连接，设置连接密码，记下电脑上的 8 组连接指纹。
 2. 在本人管理的独立服务器上准备 Node 24 和锁文件对应的 ws 模块。部署 src/plugins/private-entry/ 下的 relay.mjs、admission.mjs 和 transport.json，给该进程的环境变量 DSHREZ_ROOM 填入这 8 组指纹，运行 node relay.mjs serve。该程序只监听服务器的 127.0.0.1:32086。服务器仅为 /dshrez/v1 提供有访问控制的 HTTPS WebSocket 升级，使用有效证书和独立域名的 443 端口。中继房间号仅用于会合，仍要独立限制访问与连接频率。

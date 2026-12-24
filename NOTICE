@@ -14,3 +14,9 @@ LICENSES.chromium.html in its electron/ directory.
 The DSHReZ application mark and single-letter tray icon are project artwork
 selected by the project owner. See brand/SOURCE.md in the installed release.
 They do not signify an upstream endorsement.
+
+The optional QUIC carrier uses Iroh FFI v2.0.0 (N0, INC., MIT).
+See android/Iroh-MIT.txt and scripts/iroh.sh for the upstream revision
+and the Linux endpoint preset adjustment. The Android application also
+uses JNA 5.17.0, Kotlin 2.0.21 and kotlinx.coroutines 1.9.0 (Apache 2.0).
+Dependency checksums are pinned in android/iroh.lock.

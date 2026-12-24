@@ -9,7 +9,7 @@ def private_args(config: Path):
     if not config.exists():
         return []
     data = json.loads(config.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) - {"enabled", "private_https_root", "approved_host", "links"}:
+    if not isinstance(data, dict) or set(data) - {"enabled", "private_https_root", "approved_host", "links", "p2p"}:
         raise ValueError("Invalid private entry configuration")
     if data.get("enabled", False) is False:
         return []
@@ -17,6 +17,10 @@ def private_args(config: Path):
         raise ValueError("enabled must be boolean")
     mode=data.get("links","https")
     if mode not in ("both","lan","bluetooth","https","all","relay"):raise ValueError("Unsupported transport")
+    rendezvous=data.get("p2p","direct")
+    if rendezvous not in ("direct","off") and (not isinstance(rendezvous,str) or len(rendezvous)>261 or
+        not re.fullmatch(r'https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}',rendezvous)):
+        raise ValueError("Invalid Iroh rendezvous origin")
     if mode=="relay":
         parsed=urlsplit(data["private_https_root"])
         name=parsed.hostname or ""
@@ -56,6 +60,8 @@ def configure(config, folder, plan):
             plan['env']['DSHREZ_RELAY']=json.loads(config.read_text())['private_https_root']
         if mode!='https':
             plan['env']['DSHREZ_LINKS']='both' if mode in ('all','relay') else mode
+            if mode!='bluetooth':
+                plan['env']['DSHREZ_P2P']=json.loads(config.read_text()).get('p2p','direct')
             plan['node'].extend(['--import',str(folder/'nearby.mjs')])
         plan['web'].extend(args)
         plan['env']['DSHREZ_PRIVATE_ORIGIN'] = args[1].rstrip('/').lower()

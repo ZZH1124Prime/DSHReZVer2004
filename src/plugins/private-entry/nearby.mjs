@@ -12,7 +12,7 @@ import {outbound} from './relay.mjs'
 import {policy} from './admission.mjs'
 import {ready} from './scope.mjs'
 import {createSecureContext} from 'node:tls'
-import {readPrivate,syncPath} from './posix-state.mjs'
+import {readPrivate,syncPath,publish} from './posix-state.mjs'
 function certificate(dir){
   const parent=path.dirname(dir)
   fs.mkdirSync(parent,{mode:0o700,recursive:true})
@@ -149,9 +149,42 @@ function boot(){
     bind()
   }
   if(!doLAN)return
+  // Never bind to a wildcard, a TUN or a public interface. UDP follows
+  // the selected physical LAN. An optional rendezvous is operator-supplied.
+  let adapter,desired,opening=false,tries=0,stable
+  async function reconcile(){
+    if(opening||adapter?.ip===desired)return
+    opening=true
+    try{
+      clearTimeout(stable)
+      if(adapter){const old=adapter;adapter=null;state.p2p=false;save();await old.stop()}
+      if(!desired||tries>policy.retries)return
+      const ipv4=desired
+      const key=path.join(os.homedir(),'.local/state/dshrezver2004/nearby/iroh.key')
+      const {startP2p}=await import('./iroh.mjs')
+      if(!fs.existsSync(key)){
+        const {randomBytes}=await import('node:crypto')
+        publish(key,randomBytes(32))
+      }
+      const secret=readPrivate(key,32)
+      try{
+        const relay=process.env.DSHREZ_P2P||''
+        const endpoint=await startP2p({identity,target,ipv4,secret,relay:relay==='direct'?'':relay,
+          onFailure(){if(adapter?.ip===ipv4){adapter=null;tries++;state.p2p=false;save()}}})
+        adapter={ip:ipv4,stop:endpoint.stop}
+        state.p2p=true;save()
+        stable=setTimeout(()=>{tries=0},30000).unref()
+      }finally{secret.fill(0)}
+    }catch{tries++;state.p2p=false;save()}
+    finally{opening=false}
+  }
   const live=new Map(),failures=new Map()
   function sync(){
     const rows=addresses()
+    if(process.env.DSHREZ_P2P&&process.env.DSHREZ_P2P!=='off'){
+      if(desired!==rows[0]?.address){desired=rows[0]?.address;tries=0}
+      void reconcile()
+    }
     for(const key of failures.keys())if(!rows.some(r=>JSON.stringify(r)===key))failures.delete(key)
     for(const [key,record] of live)if(!rows.some(x=>JSON.stringify(x)===key)){
       live.delete(key);record.server.close();for(const s of record.sockets)s.destroy()

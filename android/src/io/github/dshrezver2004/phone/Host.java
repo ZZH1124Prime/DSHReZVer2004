@@ -67,11 +67,12 @@ final class Host {
     }
     static final class State {
         String pin="",relay="",hostName="";
+        P2p.Route quic;
         LinkedHashSet<String> links=new LinkedHashSet<>();
         String deviceId="",pendingDevice="",changeDevice="";
         String hostId="",pendingHost="",changeHost="";
         int protocol=1;
-        boolean takeover,create,historyV1,workspaceV1,providersV1,attachmentsV1,summaryV1,searchV1,completionV1;
+        boolean qualityV1,takeover,create,historyV1,workspaceV1,providersV1,attachmentsV1,summaryV1,searchV1,completionV1;
         String workspace="";
         String creating="",fresh="";
         String route(String room){return hostId+"#"+deviceId+"#"+room;}
@@ -93,7 +94,7 @@ final class Host {
         State reader(){
             State copy=new State();
             copy.endpoint=endpoint;copy.hostId=hostId;copy.sid=sid;copy.deviceId=deviceId;
-            copy.pin=pin;copy.cookie=cookie;copy.profile=profile;copy.relay=relay;
+            copy.pin=pin;copy.cookie=cookie;copy.profile=profile;copy.relay=relay;copy.quic=quic;
             copy.protocol=protocol;copy.historyV1=historyV1;copy.summaryV1=summaryV1;copy.searchV1=searchV1;copy.completionV1=completionV1;
             return copy;
         }
@@ -112,7 +113,7 @@ final class Host {
         long start=System.nanoTime();budget.begin();
         Transport.Reply response=null;
         try{response=Transport.forState(state).post(route,packet,auth);}
-        finally{budget.end(start,response==null?0:response.units);}
+        finally{budget.end(start,response==null||response.status!=200?0:response.units);}
         int status=response.status;
         if(auth&&(status==401||status==403)){
             state.cookie="";state.takeover=state.create=false;
@@ -172,6 +173,7 @@ final class Host {
             throw new Failure("连接指纹已变化，请核实电脑身份。");
         if(!Nearby.local(verified.endpoint))state.links.clear();
         if(!verified.hostName.isEmpty())state.hostName=verified.hostName;
+        state.quic=null;state.links.removeIf(a->a.startsWith(P2p.PREFIX));
         state.pin=verified.pin;
         state.links.addAll(verified.links);state.links.add(verified.endpoint);
         state.endpoint=verified.endpoint;state.deviceId=verified.deviceId;state.cookie=verified.cookie;
@@ -195,11 +197,16 @@ final class Host {
     }
     private void alternate(Nearby.Unavailable offline,int step,boolean exit)throws IOException{
         if(!switchable(exit))throw offline;
-        List<String> paths=new ArrayList<>();
-        for(String a:state.links)if(!a.equals(state.endpoint)&&Nearby.local(a)&&
-            (!a.startsWith("relay://")||a.equals(state.relay)))paths.add(a);
+        // One candidate per carrier before any historical LAN addresses.
+        // Three obsolete DHCP addresses must not starve the other carriers.
+        Map<String,String> latest=new LinkedHashMap<>();
+        ArrayList<String> recent=new ArrayList<>(state.links);Collections.reverse(recent);
+        for(String a:recent)if(!a.equals(state.endpoint)&&Nearby.local(a)&&
+            (!a.startsWith("relay://")||a.equals(state.relay)))latest.putIfAbsent(a.split(":",2)[0],a);
+        if(!state.relay.isEmpty()&&!state.relay.equals(state.endpoint))latest.putIfAbsent("relay",state.relay);
+        List<String> paths=new ArrayList<>(latest.values());
         if(paths.isEmpty())throw offline;
-        selectPath(paths.get(paths.size()-1-Math.floorMod(step,paths.size())),exit);
+        selectPath(paths.get(Math.floorMod(step,paths.size())),exit);
     }
     private boolean switchable(boolean exit){
         return state.paired()&&!state.pin.isEmpty()&&Nearby.local(state.endpoint)&&
@@ -219,7 +226,7 @@ final class Host {
              types.add(route.split(":",2)[0]))routes.add(route);
         String fastest=null;long best=Long.MAX_VALUE;
         for(String route:routes){
-            State probe=new State();probe.pin=state.pin;probe.endpoint=route;probe.cookie=state.cookie;
+            State probe=new State();probe.quic=state.quic;probe.pin=state.pin;probe.endpoint=route;probe.cookie=state.cookie;
             Host reader=new Host(probe,x->{});
             try{
                 JsonObject args=obj("action","capabilities");
@@ -247,7 +254,7 @@ final class Host {
         if(!switchable(exit))throw new Failure("请先核对未完成的操作。");
         address=Nearby.endpoint(address);
         if(address.startsWith("relay://")&&!address.equals(state.relay))throw new Failure("请先从已连接电脑同步中继地址。");
-        State probe=new State();
+        State probe=new State();probe.quic=state.quic;
         probe.pin=state.pin;probe.hostId=state.hostId;probe.deviceId=state.deviceId;probe.sid=state.sid;
         probe.endpoint=address;probe.cookie=state.cookie;probe.profile=state.profile;
         try{new Host(probe,x->{}).identify();}
@@ -264,7 +271,7 @@ final class Host {
         while(state.links.size()>12)state.links.remove(state.links.iterator().next());
         if(!probe.hostName.isEmpty())state.hostName=probe.hostName;
         state.endpoint=address;state.profile=probe.profile;state.relay=probe.relay;
-        state.create=probe.create;state.takeover=probe.takeover;state.protocol=probe.protocol;state.historyV1=probe.historyV1;state.workspaceV1=probe.workspaceV1;state.providersV1=probe.providersV1;state.attachmentsV1=probe.attachmentsV1;state.summaryV1=probe.summaryV1;state.searchV1=probe.searchV1;state.completionV1=probe.completionV1;
+        state.qualityV1=probe.qualityV1;state.create=probe.create;state.takeover=probe.takeover;state.protocol=probe.protocol;state.historyV1=probe.historyV1;state.workspaceV1=probe.workspaceV1;state.providersV1=probe.providersV1;state.attachmentsV1=probe.attachmentsV1;state.summaryV1=probe.summaryV1;state.searchV1=probe.searchV1;state.completionV1=probe.completionV1;
         try{save();}catch(IOException failed){state.endpoint=old;throw failed;}
         if(!probeOnly)Nearby.keepOnly(address);
     }
@@ -281,6 +288,7 @@ final class Host {
             String relay=text(caps,"relay");
             state.relay=!state.pin.isEmpty()&&Nearby.validRelay(relay)?"relay://"+relay.substring(8):"";
             state.protocol=caps.get("version").getAsInt();
+            state.qualityV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("quality-v1"));
             state.historyV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("history-v1"));
             state.providersV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("providers-v1"));
             state.completionV1=state.protocol==2&&caps.getAsJsonArray("features").contains(new JsonPrimitive("completion-v1"));
@@ -303,6 +311,11 @@ final class Host {
         if(installation!=null&&state.protocol==2&&caps.has("features")&&caps.getAsJsonArray("features").contains(new JsonPrimitive("installation-v1"))){
             JsonObject details=installation.details(state.hostId);
             rpc("rez/mode",details);
+        }
+        if(installation!=null&&state.protocol==2&&caps.has("features")&&!state.uncertain()&&state.change.isEmpty()){
+            try{P2p.sync(this,caps);}
+            catch(Failure e){if(e.unauthorized)throw e;}
+            catch(Nearby.Unavailable|Nearby.ReadTimeout e){/* next authenticated session resumes binding */}
         }
         // Reproduce rc.4's random, per-origin browser profile. No hardware identifiers.
         if(state.profile.isEmpty()){state.profile=UUID.randomUUID().toString();save();}

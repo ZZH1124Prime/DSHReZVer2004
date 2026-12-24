@@ -28,6 +28,7 @@ def snapshot(apk):
     if int(code)>=16:expected+=['android.permission.BLUETOOTH_ADMIN','android.permission.ACCESS_COARSE_LOCATION','android.permission.ACCESS_FINE_LOCATION','android.permission.BLUETOOTH_SCAN']
     if int(code)>=17:expected+=['android.permission.POST_NOTIFICATIONS']
     if int(code)>=21:expected+=['android.permission.FOREGROUND_SERVICE','android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE','android.permission.FOREGROUND_SERVICE_DATA_SYNC','android.permission.CHANGE_WIFI_MULTICAST_STATE']
+    if int(code)>=22:expected+=['android.permission.ACCESS_NETWORK_STATE']
     check(re.findall(r"uses-permission: name='([^']+)'",info)==expected,'Unexpected permissions')
     xml=output('aapt','dump','xmltree',apk,'AndroidManifest.xml')
     check('sharedUserId' not in xml,'Unexpected Android identity')
@@ -35,7 +36,11 @@ def snapshot(apk):
         check(re.search(r'android:'+field+r'\([^)]*\)=\(type 0x12\)0x0\b',xml),'Unsafe '+field)
     with zipfile.ZipFile(apk) as z:
         check(not any(re.search(r'(^|/)(private|tests|fixture|androidTest)/|\.(pem|p12|pass|key|jks|keystore)$',f,re.I) for f in z.namelist()),'Private material path')
-        dex=z.read('classes.dex')
+        if int(code)>=22:
+            for abi in ('arm64-v8a','armeabi-v7a','x86_64','x86'):
+                for lib in ('iroh_ffi','jnidispatch'):
+                    check(z.getinfo(f'lib/{abi}/lib{lib}.so').file_size>4096,'Missing native library')
+        dex=b''.join(z.read(f) for f in z.namelist() if re.fullmatch(r'classes\d*\.dex',f))
         check(all(x in dex for x in (b'AndroidKeyStore',b'connection.v1',b'dshrez.connection.v1')),'Missing existing paired state identifiers')
         check(not any(x in dex for x in (b'fixture.test.internal',b'qa-fake-only',b'setHostnameVerifier',b'setSSLSocketFactory',b'DEEPSEEK_API_KEY',b'/Smoke;',b'android/webkit/WebView')),'Test or non-native APIs')
         identity=hashlib.sha256(dex).hexdigest()

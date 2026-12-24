@@ -1,9 +1,15 @@
 #!/bin/bash
 source "$(dirname "$0")/paths.sh"
 source android/components.sh
+source android/iroh.sh jvm
 classes="$(mktemp -d "$out/test.XXXXXX")"
 trap 'rm -rf -- "$classes"' EXIT
-javac --release 8 -encoding UTF-8 -cp "$classpath" -d "$classes" "$src/Host.java" "$src/Follow.java" "$src/Transcript.java" "$src/Takeover.java" "$src"/{Parts,Pages,Transport,Nearby,ConnectionInfo,Duplex,RelaySocket,EyeActions,Blue,BlueStore,ModelBook,RemoteModels,HistorySource,Segments,PortableConfig,DeviceSpace,MenuStack}.java android/tests/{Smoke,LinkCheck,BlueSmoke,SpaceSmoke,FleetCheck,BackupCheck,NavigationCheck}.java
+javac --release 8 -encoding UTF-8 -cp "$classpath" -d "$classes" "$src/Host.java" "$src/Follow.java" "$src/Transcript.java" "$src/Takeover.java" "$src"/{P2p,Parts,Pages,Transport,Nearby,ConnectionInfo,Duplex,RelaySocket,EyeActions,Blue,BlueStore,ModelBook,RemoteModels,HistorySource,Segments,PortableConfig,DeviceSpace,MenuStack}.java android/tests/{Smoke,P2pCheck,LinkCheck,BlueSmoke,SpaceSmoke,FleetCheck,BackupCheck,NavigationCheck}.java
+if [[ "${1:-}" == --p2p ]];then
+    if [[ ! -s build/p2p/iroh-ffi/target/ci/libiroh_ffi.so ]];then bash scripts/iroh.sh --jvm;fi
+    QA_P2P=1 timeout 100 /usr/bin/python3 -I -u android/tests/controlled.py "$classes:$classpath"
+    exit 0
+fi
 if [[ "${1:-}" == --multi ]];then
     limit=480
     if [[ -n "${QA_PACE:-}" ]];then limit=7950;fi

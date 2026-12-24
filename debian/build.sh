@@ -42,12 +42,13 @@ install -m 755 src/runtime/host "$runtime/runtime/"
 install -m 644 src/plugins/direct-outbound/{plugin.py,direct.mjs} "$runtime/plugins/direct-outbound/"
 python3 debian/visuals.py "$runtime"
 python3 debian/modes.py "$runtime"
+bash scripts/iroh.sh "$runtime"
 python3 debian/decorations.py "$runtime"
 python3 -I debian/history.py "$runtime"
 for component in sidebar conversation workspace;do
     "$runtime/bin/node" --check "$runtime/node_modules/@deepseek-ai/dsh-client-ui-$component/lib/client.js"
 done
-for entry in scope attachments posix-state relay link nearby;do "$runtime/bin/node" --check "$runtime/plugins/private-entry/$entry.mjs";done
+for entry in scope attachments posix-state relay link nearby iroh;do "$runtime/bin/node" --check "$runtime/plugins/private-entry/$entry.mjs";done
 "$runtime/bin/node" --check "$runtime/client/preload.cjs"
 "$runtime/bin/node" --check "$runtime/client/authorization.cjs"
 "$runtime/bin/node" --check "$runtime/node_modules/@deepseek-ai/dsh-client-ui-settings-account/lib/client.js"

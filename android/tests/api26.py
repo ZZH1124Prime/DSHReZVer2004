@@ -12,11 +12,29 @@ if apk:
     tool=sdk/'build-tools/35.0.0/dexdump'
     ref=re.compile(r' L((?:android|java|javax|org/json|org/xmlpull|org/w3c|dalvik)/[^;]+);\.(\S+) // (?:field|method)@')
     methods=set()
+    # kotlinx.coroutines 1.9.0 bundles a JVM-only cache. Keep the API-34
+    # exemption local to that constructor and check the final DEX branch.
+    owner=''
+    cache_init=[]
+    cache_callers=[]
     with subprocess.Popen([str(tool),'-d',sys.argv[1]],stdout=subprocess.PIPE,text=True,errors='replace') as dump:
         for line in dump.stdout:
+            if 'Class descriptor  :' in line:owner=line.split("'")[1]
+            if 'Ljava/lang/ClassValue;.<init>' in line:cache_callers.append(owner)
+            if owner=='Lkotlinx/coroutines/internal/ExceptionsConstructorKt;' and '|' in line:cache_init.append(line.split('|',1)[1].strip())
             match=ref.search(line)
             if match:methods.add('.'.join(match.groups()))
         assert dump.wait()==0
+    if cache_callers:
+        assert cache_callers==['Lkotlinx/coroutines/internal/ClassValueCtorCache$cache$1;']
+        index=next(i for i,s in enumerate(cache_init) if 'getANDROID_DETECTED:()Z' in s)
+        code=cache_init[index:index+9]
+        assert 'move-result' in code[1] and 'if-eqz' in code[2]
+        target=code[2].split(', ')[1].split()[0]
+        assert 'WeakMapCtorCache;.INSTANCE' in code[3] and ': goto ' in code[5]
+        assert code[6].startswith(target+':') and 'ClassValueCtorCache;.INSTANCE' in code[6]
+        assert 'WeakMapCtorCache;.INSTANCE' in cache_init[index+9]
+        print('DEX verified Android selects WeakMapCtorCache, ClassValue confined to the non-Android cache')
 else:
     javap=subprocess.check_output([str(jdk/'bin/javap'),'-verbose',*map(str,classes.glob('*.class'))],text=True)
     methods=set(re.findall(r'(?:Methodref|Fieldref)\s+#[^/]+// ((?:android|java|javax)/[^\s]+)',javap))
@@ -34,6 +52,7 @@ for item in sorted(methods):
     cls,mem=item.split('.',1)
     key,signature=mem.split(':',1)
     level=since(cls,key.strip('"')+(signature if '(' in signature else ''))
+    if apk and (level,cls,key)==(34,'java/lang/ClassValue','<init>') and cache_callers:continue
     if level>26:higher.add((level,cls,key))
     if not level:unresolved.add((cls,key,signature))
 print('Checked',len(methods),'platform references in', 'APK' if apk else 'javac output')

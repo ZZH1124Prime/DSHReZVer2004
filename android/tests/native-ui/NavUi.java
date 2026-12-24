@@ -763,6 +763,25 @@ public class NavUi{
   Continuity.local(p,false);lifecycle.destroy();c.destroy();
   System.out.println("PASS Android ongoing and completed channels, foreground suppressed, dedup after dismissal, opaque jump to local history");
  }
+ @Test public void pairedP2pSelection()throws Exception{
+  ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
+  p=c.get();panels=(Panels)get("panels");set("active",true);set("foreground",true);set("identified",true);
+  Host.State h=new Host.State();h.deviceId="synthetic";h.cookie="fake";h.hostId="fixture";h.hostName="测试电脑";
+  h.endpoint="bt://00:00:00:00:00:00";h.pin=String.join("",Collections.nCopies(64,"a"));
+  h.links.add(h.endpoint);h.links.add("lan://192.168.70.2");h.links.add("p2p://"+String.join("",Collections.nCopies(64,"b")));
+  set("state",h);call("frame","list");c.visible();idle();
+  DeviceSpace.Book b=new DeviceSpace.Book();b.active=b.add();DeviceSpace.Slot slot=b.entries.get(b.active);slot.state=h;
+  slot.quality.put(Pages.Budget.identity(h),new DeviceSpace.Sample(87,.035));
+  call("showDevices",Arrays.asList(new DeviceSpace.Row(b.active,slot,b,0)));idle();
+  assertNotNull(find(root(),"延时 87ms"));tap("⋯");
+  ListView list=((AlertDialog)panels.top()).getListView();assertEquals("切换通道",list.getItemAtPosition(3));
+  list.performItemClick(list.getChildAt(3),3,3);idle();
+  assertNotNull(find(root(),"自动选择"));assertNotNull(find(root(),"192.168.70.2"));
+  tap("P2P");shot("p2p-selector");
+  assertEquals("P2P",((EditText)find(root(),"局域网 IP")).getText().toString());tap("取消");
+  assertEquals("bt://00:00:00:00:00:00",h.endpoint);panels.clear();c.destroy();
+  System.out.println("PASS DeviceSpace > options > switch > P2P > cancel preserves original Bluetooth route");
+ }
  @Test public void visibleMeter()throws Exception{
   ActivityController<Phone> c=Robolectric.buildActivity(Phone.class).create();
   p=c.get();panels=(Panels)get("panels");set("active",true);set("foreground",true);set("identified",true);

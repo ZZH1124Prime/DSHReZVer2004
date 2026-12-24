@@ -176,15 +176,17 @@ public final class Phone extends Activity {
         EditText address=input("局域网 IP",false);
         pathPicker(form,address,null);
         if(row.paths.length>1)menuRow(form,"自动选择",()->address.setText("自动选择"));
+        String[] direct={null};
         for(String a:row.paths)if(!row.endpoint.equals(a)&&Nearby.local(a))
-            menuRow(form,a.startsWith("relay://")?"HTTPS · 自建中继":a.replaceFirst("^lan://",""),()->address.setText(a));
+            if(a.startsWith(P2p.PREFIX)){direct[0]=a;menuRow(form,"P2P",()->address.setText("P2P"));}
+            else menuRow(form,a.startsWith("relay://")?"HTTPS · 自建中继":a.replaceFirst("^lan://",""),()->address.setText(a));
         add(form,address,FULL,AUTO,0,4);
         ScrollView scroll=new ScrollView(this);scroll.addView(form);
         AlertDialog dialog=new AlertDialog.Builder(this).setView(scroll).setNegativeButton("取消",null).setPositiveButton("连接",null).create();
         alert(dialog);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             final String target;
-            try{target="自动选择".contentEquals(address.getText())?null:Nearby.endpoint(address.getText().toString().trim());}
+            try{target="自动选择".contentEquals(address.getText())?null:"P2P".contentEquals(address.getText())&&direct[0]!=null?direct[0]:Nearby.endpoint(address.getText().toString().trim());}
             catch(Exception invalid){address.setError("请选择蓝牙设备或输入电脑的局域网 IP。");return;}
             if(job&&!identified&&pendingText.isEmpty()){generation++;job=false;Nearby.cancelOpening();}
             if(job){address.setError("正在核对当前连接，请稍后重试。");return;}
@@ -658,6 +660,8 @@ public final class Phone extends Activity {
     }
     @Override protected void onCreate(Bundle saved){
         super.onCreate(saved);
+        android.content.Context process=getApplicationContext();
+        P2p.initialize=()->computer.iroh.IrohAndroid.installAndroidContext(process);
         picker=new Picker(this,this::showFiles,msg->notice(msg,true));
         radio=new Radio(this);notices=new Notices(this);
         blue=saved!=null&&saved.getBoolean("localChat",false);
@@ -976,30 +980,52 @@ public final class Phone extends Activity {
     }
     private final class Meter extends LinearLayout implements Runnable {
         final TextView latency=text("延时 —",12,DIM,false),rate=text("速率 —",12,DIM,false);
-        final boolean current;
-        Meter(DeviceSpace.Row row){
-            super(Phone.this);setOrientation(HORIZONTAL);setPadding(dp(32),0,dp(8),dp(6));current=row.active;
+        final DeviceSpace.Row row;
+        final Dialog owner;
+        volatile int epoch;
+        long ms;double mb;
+        boolean dirty;
+        Meter(DeviceSpace.Row row,Dialog owner){
+            super(Phone.this);this.row=row;this.owner=owner;
+            setOrientation(HORIZONTAL);setPadding(dp(32),0,dp(8),dp(6));
             add(this,latency,0,AUTO,4,0);add(this,rate,0,AUTO,6,0);
+            ms=row.lastMs;mb=row.lastRate;render(false);
+        }
+        private void render(boolean live){
+            latency.setText(ms>0?"延时 "+ms+"ms":"延时 —");rate.setText("速率 "+Pages.Budget.label(mb));
+            latency.setTextColor(live&&ms>0?qualityColor(1-(ms-50)/500.0):DIM);
+            rate.setTextColor(live&&mb>0?qualityColor(Math.log10(1+mb*100)/2):DIM);
         }
         public void onVisibilityAggregated(boolean shown){
             super.onVisibilityAggregated(shown);if(shown)resume();else pause();
         }
         protected void onDetachedFromWindow(){pause();if(meter==this)meter=null;super.onDetachedFromWindow();}
-        void pause(){removeCallbacks(this);}
-        void resume(){pause();if(current&&active&&foreground&&isShown())run();}
+        void pause(){
+            removeCallbacks(this);epoch++;
+            if(dirty&&vault!=null){
+                dirty=false;final long delay=ms;final double speed=mb;
+                final String key=row.key,link=row.link;
+                DIRECTORY.execute(()->{try{vault.rememberQuality(key,link,delay,speed);}catch(IOException ignored){}});
+            }
+        }
+        void resume(){pause();if(row.active&&active&&foreground&&isShown())run();}
         public void run(){
-            if(!current||!active||!foreground||!isAttachedToWindow()||!isShown())return;
+            if(!row.active||!active||!foreground||!isAttachedToWindow()||!isShown()||!panels.current(owner))return;
             Pages.Budget b=state!=null&&state.paired()&&identified&&!disconnected&&!stoppedRetries&&
-                !"paused".equals(view)?Pages.Budget.of(state):null;
-            long ms=b==null?0:b.latency();double mb=b==null?0:b.rate();
-            latency.setText(ms>0?"延时 "+ms+"ms":"延时 —");rate.setText("速率 "+Pages.Budget.label(mb));
-            latency.setTextColor(ms>0?qualityColor(1-(ms-50)/500.0):DIM);
-            rate.setTextColor(mb>0?qualityColor(Math.log10(1+mb*100)/2):DIM);
+                !"paused".equals(view)&&row.link.equals(Pages.Budget.identity(state))?Pages.Budget.of(state):null;
+            boolean live=b!=null&&b.recent()&&b.latency()>0&&b.rate()>0;
+            if(live){ms=b.latency();mb=b.rate();dirty=true;}
+            render(live);
+            if(b!=null&&state.qualityV1&&Nearby.local(state.endpoint)&&!posting&&!job&&!paging&&
+               (page==null||!page.running)&&(channel==null||!channel.running())&&b.probeDue()){
+                int stamp=epoch,key=generation;Host.State copy=state.reader();
+                PREFETCH.execute(()->Nearby.measure(copy,()->stamp==epoch&&key==generation));
+            }
             postDelayed(this,1800);
         }
     }
     private void linkQuality(LinearLayout body,Dialog owner,DeviceSpace.Row row){
-        Meter bar=new Meter(row);if(row.active)meter=bar;add(body,bar,FULL,AUTO,0,0);
+        Meter bar=new Meter(row,owner);if(row.active)meter=bar;add(body,bar,FULL,AUTO,0,0);
     }
     private void showDevices(List<DeviceSpace.Row> rows){
         Dialog d=new Dialog(this);d.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1162,7 +1188,7 @@ public final class Phone extends Activity {
             else sessions((List<?>)v);
             if(!state.creating.isEmpty())notice("新建结果未知，已保留请求编号。",true);
             if((restored||changedPath[0])&&state!=null&&!state.uncertain()&&state.change.isEmpty()&&status.getCurrentTextColor()!=RED){
-                String path=state.endpoint.startsWith("bt://")?"蓝牙":state.endpoint.startsWith("relay://")?"HTTPS 中继":"局域网";
+                String path=state.endpoint.startsWith(P2p.PREFIX)?"P2P":state.endpoint.startsWith("bt://")?"蓝牙":state.endpoint.startsWith("relay://")?"HTTPS 中继":"局域网";
                 notice(changedPath[0]?"已通过"+path+"重连":"已重连",false);
             }
         },this::readFailure);

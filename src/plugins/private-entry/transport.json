@@ -3,6 +3,7 @@
   "path": "/rez/v1",
   "service": "_dshrez._tcp",
   "port": 32085,
+  "p2p": {"alpn":"dshrez/1","port":32086,"feature":"p2p-v1"},
   "limits": {"devices":30,"running":8,"perDevice":2,"waiting":6,"queueMs":7000,"retries":3},
   "rfcomm": "bc74bd58-ba87-4f51-94c4-f839cca15ebe",
   "serverName": "nearby.home.arpa",

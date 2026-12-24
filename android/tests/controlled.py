@@ -51,6 +51,13 @@ with tempfile.TemporaryDirectory(prefix='rez-android-') as tmp:
     if os.getenv('QA_NEARBY'):env['DSHREZ_RELAY']='https://bridge.fixture.internal'
     argv=[str(release/'bin/node'),'--import',str(root/'android/tests/stream-model.mjs'),str(release/'node_modules/@deepseek-ai/dsh/lib/bin.js'),'web',
           *[x for p in plan['patches'] for x in ('--patch',p)],'--host','127.0.0.1','--port','0','--no-open',*plan['web']]
+    if os.getenv('QA_P2P'):
+        env['QA_MODULES']=str(release/'plugins/private-entry')
+        relay=os.getenv('QA_RENDEZVOUS','')
+        if relay:
+            assert re.fullmatch('http://127[.]0[.]0[.]1:[0-9]{1,5}',relay)
+            env['QA_RENDEZVOUS']=relay
+        argv[1:1]=['--import',str(root/'android/tests/p2p-host.mjs')]
     started=time.monotonic()
     with (td/'startup').open('wb') as log:
         proc=subprocess.Popen(argv,cwd=work,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log)
@@ -105,7 +112,9 @@ with tempfile.TemporaryDirectory(prefix='rez-android-') as tmp:
                 assert rows and 0<rows[0]['seq']<query.get('beforeSeq',page['cursor']+1)
                 query.update(throughSeq=page['cursor'],beforeSeq=rows[0]['seq'])
             return [event for batch in reversed(pages) for event in batch]
-        if os.getenv('QA_MULTI'):
+        if os.getenv('QA_CONSOLE'):exec((root/'android/tests/console.py').read_text())
+        elif os.getenv('QA_P2P'):exec((root/'android/tests/p2p.py').read_text())
+        elif os.getenv('QA_MULTI'):
             import secrets
             secret=secrets.token_urlsafe()
             assert owner.rpc('rez/mode',dict(action='set-password',password=secret))['done']

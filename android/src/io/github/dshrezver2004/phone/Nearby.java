@@ -54,24 +54,66 @@ final class Nearby extends Transport {
             });
         });
     }
-    static boolean local(String value){return value.startsWith("lan://")||value.startsWith("bt://")||value.startsWith("relay://");}
+    // A carrier supplies only a reliable duplex byte stream. All carriers
+    // enter the same pinned TLS handshake, admission and receipt protocol.
+    interface Carrier {
+        String normalize(String target)throws Failure;
+        Socket dial(String target,String pin)throws IOException;
+        default Socket dial(String target,String pin,P2p.Route route)throws IOException{return dial(target,pin);}
+        default boolean requiresPin(){return false;}
+    }
+    private static final Map<String,Carrier> carriers=new ConcurrentHashMap<>();
+    static void register(String scheme,Carrier carrier){
+        if(!scheme.matches("[a-z][a-z0-9-]{0,15}")||"https".equals(scheme)||
+            carriers.putIfAbsent(scheme,Objects.requireNonNull(carrier))!=null)
+            throw new IllegalArgumentException("Invalid or duplicate carrier");
+    }
+    private static String scheme(String value){
+        int i=value.indexOf("://");return i<0?"":value.substring(0,i);
+    }
+    static boolean local(String value){return carriers.containsKey(scheme(value));}
     static boolean validRelay(String origin){
         return origin.length()<=261&&origin.matches("https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}");
     }
     interface Relay{Socket dial(String name,String pin)throws IOException;}
     static volatile Relay relay=(n,p)->{throw new Failure("中继不可用。");};
-    static String endpoint(String value)throws Failure{
-        if(value.startsWith("relay://")&&validRelay("https://"+value.substring(8)))return value;
-        if(value.matches("bt://(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"))return "bt://"+value.substring(5).toUpperCase(Locale.ROOT);
-        String a=value.replaceFirst("^lan://","");
-        if(a.matches("(?:[0-9]{1,3}[.]){3}[0-9]{1,3}")){
-            String[] parts=a.split("[.]");int[] b=new int[4];
-            for(int i=0;i<4;i++){
-                b[i]=Integer.parseInt(parts[i]);if(b[i]>255||!Integer.toString(b[i]).equals(parts[i]))throw new Failure("局域网地址无效。");
+    static {
+        register("p2p",new P2p());
+        register("lan",new Carrier(){
+            public String normalize(String a)throws Failure{
+                if(a.matches("(?:[0-9]{1,3}[.]){3}[0-9]{1,3}")){
+                    String[] parts=a.split("[.]");int[] b=new int[4];
+                    for(int i=0;i<4;i++){
+                        b[i]=Integer.parseInt(parts[i]);if(b[i]>255||!Integer.toString(b[i]).equals(parts[i]))throw new Failure("局域网地址无效。");
+                    }
+                    if(b[0]==10||b[0]==172&&b[1]>=16&&b[1]<=31||b[0]==192&&b[1]==168)return a;
+                }
+                throw new Failure("请选择蓝牙设备或输入电脑的局域网 IPv4 地址。");
             }
-            if(b[0]==10||b[0]==172&&b[1]>=16&&b[1]<=31||b[0]==192&&b[1]==168)return "lan://"+a;
-        }
-        throw new Failure("请选择蓝牙设备或输入电脑的局域网 IPv4 地址。");
+            public Socket dial(String a,String pin)throws IOException{return lan.dial(a);}
+        });
+        register("bt",new Carrier(){
+            public String normalize(String a)throws Failure{
+                if(!a.matches("(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"))throw new Failure("蓝牙地址无效。");
+                return a.toUpperCase(Locale.ROOT);
+            }
+            public Socket dial(String a,String pin)throws IOException{return bluetooth.dial(a);}
+        });
+        register("relay",new Carrier(){
+            public String normalize(String a)throws Failure{
+                if(!validRelay("https://"+a))throw new Failure("中继地址无效。");return a;
+            }
+            public boolean requiresPin(){return true;}
+            public Socket dial(String a,String pin)throws IOException{return relay.dial(a,pin);}
+        });
+    }
+    static String endpoint(String value)throws Failure{
+        String type=scheme(value);
+        String target=type.isEmpty()?value:value.substring(type.length()+3);
+        if(type.isEmpty())type="lan";
+        Carrier carrier=carriers.get(type);
+        if(carrier==null)throw new Failure("连接方式无效。");
+        return type+"://"+carrier.normalize(target);
     }
     static String input(String value)throws Failure{
         String a=value.trim();return a.startsWith("https://")?origin(a):endpoint(a);
@@ -101,13 +143,15 @@ final class Nearby extends Transport {
         }
     }
     static void probe(String address)throws IOException{
-        try(SSLSocket ignored=secure(address,"")){throw new IOException("Unverified identity");}
+        try(SSLSocket ignored=secure(address,"",null)){throw new IOException("Unverified identity");}
     }
-    private static SSLSocket secure(String address,String pin)throws IOException{
+    private static SSLSocket secure(String address,String pin,P2p.Route route)throws IOException{
         String value=endpoint(address);
-        if(value.startsWith("relay://")&&!pin.matches("[a-f0-9]{64}"))throw new Failure("请先核对电脑指纹。");
+        String type=scheme(value);
+        Carrier adapter=carriers.get(type);
+        if(adapter.requiresPin()&&!pin.matches("[a-f0-9]{64}"))throw new Failure("请先核对电脑指纹。");
         long stamp=currentAttempt();
-        Socket carrier=value.startsWith("relay://")?relay.dial(value.substring(8),pin):value.startsWith("bt://")?bluetooth.dial(value.substring(5)):lan.dial(value.substring(6));
+        Socket carrier=adapter.dial(value.substring(type.length()+3),pin,route);
         watchOpening(carrier,stamp);
         Verifier verifier=new Verifier(pin);
         try{
@@ -160,14 +204,14 @@ final class Nearby extends Transport {
             }
         }
     }
-    private static Peer peer(String endpoint,String pin)throws IOException{
+    private static Peer peer(String endpoint,String pin,P2p.Route route)throws IOException{
         synchronized(guard){
             Peer p=connections.get(endpoint);
             if(p!=null&&!p.failed&&!p.carrier.isClosed()&&p.isOpen()&&p.pin.equals(pin)&&!pin.isEmpty())return p;
             if(p!=null){connections.remove(endpoint);p.shutdown();}
             while(connections.size()>=2)connections.remove(connections.keySet().iterator().next()).shutdown();
             long stamp=currentAttempt();
-            SSLSocket tls=secure(endpoint,pin);
+            SSLSocket tls=secure(endpoint,pin,route);
             watchOpening(tls,stamp);
             p=new Peer(tls,pin,endpoint.startsWith("bt://"));p.address=endpoint;
             try{
@@ -220,6 +264,7 @@ final class Nearby extends Transport {
         final String pin;
         final ConcurrentHashMap<String,Request> requests=new ConcurrentHashMap<>();
         volatile Feed stream;
+        volatile long lastInbound;
         final AtomicLong partial;
         boolean radio;
         String address;
@@ -285,6 +330,7 @@ final class Nearby extends Transport {
             }
         }
         public void onMessage(String raw){
+            lastInbound=System.nanoTime();
             try{
                 JsonObject msg=JsonParser.parseString(raw).getAsJsonObject();String id=text(msg,"id");
                 Request r=requests.get(id);
@@ -313,6 +359,29 @@ final class Nearby extends Transport {
             finally{requests.remove(id);}
         }
     }
+    // Never dial, close, switch or health-check a busy socket for the meter.
+    // Returning to the chat invalidates the generation even for an in-flight read.
+    static void measure(State state,java.util.function.BooleanSupplier visible){
+        Peer p;
+        synchronized(guard){p=connections.get(state.endpoint);}
+        if(p==null||!p.pin.equals(state.pin)||p.failed||!p.isOpen()||!p.requests.isEmpty()||
+            p.stream!=null&&System.nanoTime()-p.lastInbound<3_500_000_000L||!visible.getAsBoolean())return;
+        String id=UUID.randomUUID().toString(),op="rez/mode";
+        Request r=new Request(false);
+        JsonObject request=obj("type","client-request","rpcId",id,"method",op,"payload",obj("args",obj("action","quality")));
+        p.requests.put(id,r);
+        try{
+            if(!visible.getAsBoolean()||p.requests.size()!=1)return;
+            long start=System.nanoTime();
+            p.send(obj("v",1,"id",id,"kind","post","cookie",state.cookie,"route","/api/"+op,"body",request).toString());
+            JsonObject reply=child(r.get(3500,TimeUnit.MILLISECONDS),"body"),result=child(reply,"result");
+            if(visible.getAsBoolean()&&id.equals(text(reply,"rpcId"))&&flag(result,"ok",true)&&text(child(result,"value"),"sample").length()==8192){
+                Pages.Budget b=Pages.Budget.of(state);b.begin();b.end(start,r.received);
+            }
+        }catch(InterruptedException e){Thread.currentThread().interrupt();}
+        catch(Exception ignored){/* A missed optional observation never disconnects a device. */}
+        finally{p.requests.remove(id);}
+    }
     private final class Feed implements Stream {
         final JsonArray frames;final Consumer<JsonObject> receive;final Runnable disconnected;
         final String id=UUID.randomUUID().toString();
@@ -322,7 +391,7 @@ final class Nearby extends Transport {
             try{IO.execute(()->{
                 try{
                     if(closed)return;
-                    Peer p=peer(state.endpoint,state.pin);
+                    Peer p=peer(state.endpoint,state.pin,state.quic);
                     synchronized(this){
                         if(closed)return;
                         link=p;p.stream=this;
@@ -345,7 +414,7 @@ final class Nearby extends Transport {
     Reply post(String route,JsonObject packet,boolean auth)throws IOException{
         long stamp=currentAttempt();
         try{
-            Peer active=peer(state.endpoint,state.pin);
+            Peer active=peer(state.endpoint,state.pin,state.quic);
             boolean read=probeSafe(route,packet)||route.startsWith("/pairing/")||route.endsWith("/reportRecognition");
             if(read)watchOpening(active.carrier,stamp);
             try{return active.post(route,packet,auth?state.cookie:"");}

@@ -9,7 +9,7 @@ export const {port,serverName}=contract
 const ua='DSHReZVer2004/1.0 (Linux; Android; Mobile)'
 const credential=/^dsh-remote-[A-Za-z0-9_-]{43}=v[23][.][A-Za-z0-9_-]{1,4096}[.][A-Za-z0-9_-]{43}$/
 const uuid=x=>typeof x==='string'&&/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x)
-function admit(s,{origin,port}) {
+function admit(s,{origin,port,acceptCookie}) {
   const headers={'Host':new URL(origin).host,'User-Agent':ua}
   const agent=new http.Agent({keepAlive:true,maxSockets:4,maxFreeSockets:2,timeout:12000})
   const requests=new Map()
@@ -60,6 +60,7 @@ function admit(s,{origin,port}) {
         next()
       }
       if(kind==='close'){if(id===stream){stream=null;feed?.terminate();feed=null}return}
+      if(acceptCookie&&(!credential.test(cookie)||!acceptCookie(cookie)))return s.terminate()
       if(kind==='open'){
         if(typeof cookie!=='string'||!credential.test(cookie)||!Array.isArray(body)||body.length<2||body.length>4||
            !body.every((f,i)=>f?.type==='open'&&uuid(f.streamId)&&(i<2?f.endpoint===contract.subscriptions[i]:

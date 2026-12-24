@@ -16,7 +16,7 @@ final class Pages {
             return b;
         }
         private int pending;
-        private long last,lastRate;
+        private long last,lastRate,attempt;
         private double unitsPerMs,delay,smallReply;
         synchronized void begin(){pending++;}
         synchronized void end(long start,int units){
@@ -32,6 +32,12 @@ final class Pages {
                 unitsPerMs=unitsPerMs==0||speed<unitsPerMs?speed:.5*(speed+unitsPerMs);
             }
         }
+        synchronized boolean probeDue(){
+            long now=System.nanoTime();
+            if(pending>0||now-lastRate<20_000_000_000L||now-attempt<20_000_000_000L||now-last<2_000_000_000L)return false;
+            attempt=now;return true;
+        }
+        synchronized boolean recent(){return last!=0&&System.nanoTime()-last<25_000_000_000L;}
         synchronized boolean spare(){
             return pending==0&&System.nanoTime()-lastRate<20_000_000_000L&&delay<120&&unitsPerMs>=280;
         }
@@ -51,7 +57,8 @@ final class Pages {
             return mb<=0?"—":mb<.000001?"<0.000001 MB/s":String.format(Locale.ROOT,
                 mb>=.01?"%.2f MB/s":mb>=.0001?"%.4f MB/s":"%.6f MB/s",mb);
         }
-        static Budget of(Host.State state){return link(state==null?"local":state.route("")+"#"+state.endpoint);}
+        static String identity(Host.State state){return state==null?"local":state.route("")+"#"+state.endpoint;}
+        static Budget of(Host.State state){return link(identity(state));}
         static int utf8(String s){
             int n=0;
             for(int i=0;i<s.length();i++){

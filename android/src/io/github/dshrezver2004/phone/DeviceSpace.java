@@ -15,10 +15,18 @@ final class DeviceSpace {
         void write(Object value)throws IOException;
     }
     interface Release {void release(Host peer)throws IOException;}
+    static final class Sample {
+        long ms;
+        double rate;
+        Sample(long ms,double rate){this.ms=ms;this.rate=rate;}
+        Sample(){}
+    }
     static final class Slot {
         String name="";
         final ArrayList<String[]> unresolved=new ArrayList<>();
         long lastOnline,observed,revision;
+        // Presentation snapshot only. Never used for path selection or authentication.
+        LinkedHashMap<String,Sample> quality=new LinkedHashMap<>();
         boolean online;
         Host.State state=new Host.State();
     }
@@ -34,13 +42,19 @@ final class DeviceSpace {
         String add(){String k=UUID.randomUUID().toString();entries.put(k,new Slot());return k;}
     }
     static final class Row {
-        final String key,name,endpoint,status;
+        final String key,name,endpoint,status,link;
+        final long lastMs;
+        final double lastRate;
         final String[] paths;
         final boolean local;
         final long lastOnline;
         final boolean active,paired,unsettled;
         Row(String key,Slot s,Book b,long now){
             this.key=key;name=s.name.isEmpty()?s.state.hostName:s.name;endpoint=s.state.endpoint;lastOnline=s.lastOnline;active=b.active.equals(key);
+            link=Pages.Budget.identity(s.state);
+            Sample previous=s.quality.get(link);
+            lastMs=previous==null?0:previous.ms;
+            lastRate=previous==null?0:previous.rate;
             LinkedHashSet<String> available=new LinkedHashSet<>();
             for(String x:s.state.links)if(!x.startsWith("relay://"))available.add(x);
             if(!s.state.relay.isEmpty())available.add(s.state.relay);
@@ -221,6 +235,16 @@ final class DeviceSpace {
         });
         if(!phoneLabel.isEmpty())result.installation=this::installation;
         return result;
+    }
+    synchronized void rememberQuality(String key,String link,long ms,double rate)throws IOException{
+        if(ms<=0||!Double.isFinite(rate)||rate<=0)return;
+        Book b=load();Slot s=b.entries.get(key);
+        if(s==null||!s.state.paired()||!link.equals(Pages.Budget.identity(s.state)))return;
+        Sample old=s.quality.get(link);
+        if(old!=null&&ms==old.ms&&rate==old.rate)return;
+        s.quality.remove(link);s.quality.put(link,new Sample(ms,rate));
+        while(s.quality.size()>12)s.quality.remove(s.quality.keySet().iterator().next());
+        storage.write(b);
     }
     synchronized void observed(String route,boolean online,long now)throws IOException{
         Book b=load();Slot s=get(b,b.active);

@@ -29,6 +29,7 @@ cp src/brand/SOURCE.md "$stage/assets/ARTWORK.md"
 cp /usr/share/common-licenses/Apache-2.0 "$stage/assets/Gson-Apache-2.0.txt"
 printf '%s\n' 'DSHReZVer2004 Android client, unofficial.' 'Google Gson 2.10.1, copyright Google Inc., Apache License 2.0.' > "$stage/assets/THIRD-PARTY.txt"
 source android/components.sh
+source android/iroh.sh apk
 source android/resources-markdown.sh
 read -r code version < <(python3 -I android/resources.py "$stage" "$mode")
 if test "$mode" != --unsigned; then
@@ -45,12 +46,13 @@ fi
 aapt2 compile --dir "$stage/res" -o "$stage/resources.zip"
 aapt2 link -o "$stage/reference.apk" -I "$platform" --manifest "$stage/AndroidManifest.xml" \
     -A "$stage/assets" --extra-packages io.noties.markwon:io.noties.markwon.ext.tables:ru.noties.jlatexmath.android --java "$stage/generated" "$stage/resources.zip"
-javac --release 8 -encoding UTF-8 -cp "$platform:$classpath" -d "$stage/classes" "$src"/*.java \
+javac --release 8 -encoding UTF-8 -cp "$platform:$classpath" -d "$stage/classes" "$src"/*.java android/IrohAndroid.java \
     $(find "$stage/generated" -name R.java -print) "$stage/Palette.java"
 jar cf "$stage/phone.jar" -C "$stage/classes" .
 d8 --release --min-api 26 --lib "$platform" --output "$stage/dex" "$stage/phone.jar" "${libraries[@]}"
 (cd "$stage/dex" && unzip -q "$components/slf4j-nop-2.0.13.jar" 'META-INF/services/*' && jar uf "$stage/reference.apk" classes*.dex META-INF/services)
-zipalign -p -f 4 "$stage/reference.apk" "$stage/unsigned.apk"
+(cd "$stage" && jar uf reference.apk lib)
+zipalign -P 16 -f 4 "$stage/reference.apk" "$stage/unsigned.apk"
 if test "$mode" = --unsigned; then
     aapt dump badging "$stage/unsigned.apk" | sed -n '1p'
     echo 'Unsigned native UI compilation only.'

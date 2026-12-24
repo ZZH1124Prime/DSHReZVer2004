@@ -66,12 +66,31 @@ class Client:
   return {'pending':live.get('pendingInput'),'approval_decisions':decisions,'session':sid,'seq':proj['asOfSeq'],'busy':bool(busy),'finish':finished,
     'last_reply':replies[-1] if replies else None,'cold':not row.get('agentAvailable'),
     'child':bool(row.get('parentSessionId')),'outcome_unknown':'TOOL_OUTCOME_UNKNOWN' in json.dumps(events)}
- def submit(self,verb,sid,text,rid,ack=False,cwd=None):
+ def history(self,sid,limit,through=None,before=None):
+  if limit<1 or limit>80 or any(x is not None and x<0 for x in (through,before)):
+   raise Refused('页长度为 1 至 80，游标不能小于 0。')
+  query={'address':{'kind':'session','sessionId':sid},'maxMessages':limit}
+  if through is not None:query['throughSeq']=through
+  if before is not None:query['beforeSeq']=before
+  page=self.rpc('page',query)
+  events=[row['event'] for row in page['records'] if row['type']=='event']
+  messages=[]
+  for event in events:
+   kind=event['type']
+   if kind not in ('user/message','assistant/message'):continue
+   data=event['data']
+   if kind=='user/message' and data.get('source',{}).get('kind')!='user':continue
+   blocks=data.get('message',data).get('content',[])
+   text=''.join(z.get('text','') for z in blocks if z.get('type')=='text')
+   messages.append({'seq':event['seq'],'role':kind.split('/')[0],'text':text,
+                    'attachments':sum(z.get('type') in ('image','file') for z in blocks)})
+  return {'session':sid,'through':page['cursor'],'before':events[0]['seq'] if events and page.get('hasMore') else None,'messages':messages}
+ def submit(self,verb,sid,text,rid,ack=False,cwd=None,workspace=None):
   if not self.guarded:raise Refused('当前 Host 尚未加载 CLI 互斥保护。请等待空闲后切换到配套版本。')
   if not re.fullmatch(r'[A-Za-z0-9._-]{6,96}',rid):raise Refused('请求编号应为 6 至 96 位英文、数字、点、短横线或下划线。')
   if not text.strip():raise Refused('请输入新指令。')
   if verb=='new':sid='session-rez-'+hashlib.sha256(rid.encode()).hexdigest()[:24]
-  packet=json.dumps([sid,verb,text],ensure_ascii=False).encode()
+  packet=json.dumps([sid,verb,text]+([workspace] if workspace else []),ensure_ascii=False).encode()
   digest=hashlib.sha256(packet).hexdigest()
   self.state.mkdir(mode=0o700,parents=True,exist_ok=True)
   with (self.state/'cli.lock').open('a') as lock:
@@ -85,6 +104,8 @@ class Client:
      if prior[0]!=digest:raise Refused('相同请求编号对应不同内容，已拒绝。')
      return dict(info,state=prior[1],duplicate=True)
     if verb=='new':
+     if workspace and not any(w['id']==workspace for w in self.rpc('rez/mode',{'action':'workspaces'})['items']):
+      raise Refused('工作区不存在，请先查看 workspaces。')
      if any(s['sessionId']==sid for s in self.sessions()):raise Refused('会话已存在，请查询后决定是否接续。')
     else:
      if (db.execute("SELECT 1 FROM requests WHERE sid=? AND state='unconfirmed'",(sid,)).fetchone() or (self.state/'emergency.json').exists()) and not (verb=='resume' and ack):
@@ -102,11 +123,13 @@ class Client:
     if verb=='new':
      # Naming only a cwd makes a Session invisible in the desktop registry.
      # Reuse the bundled default only when it is inside this profile.
-     default=self.rpc('workspace/initializeDefault',{}) or {}
-     selected=default.get('workspace',{})
-     if selected.get('path')!=str(Path(cwd)/'deepseek-harness/default-workspace'):
-      selected=self.rpc('workspace/create',{'request':{'path':str(cwd)}})['workspace']
-      if selected.get('path')!=str(Path(cwd).resolve()):raise Refused('工作区不匹配，未提交。')
+     if workspace:selected={'workspaceId':workspace}
+     else:
+      default=self.rpc('workspace/initializeDefault',{}) or {}
+      selected=default.get('workspace',{})
+      if selected.get('path')!=str(Path(cwd)/'deepseek-harness/default-workspace'):
+       selected=self.rpc('workspace/create',{'request':{'path':str(cwd)}})['workspace']
+       if selected.get('path')!=str(Path(cwd).resolve()):raise Refused('工作区不匹配，未提交。')
      created=self.rpc('create',{'sessionId':sid,'workspaceId':selected['workspaceId']})
      if created.get('sessionId')!=sid:raise Refused('Host 未返回指定会话，已停止。')
      initial=self.rpc('state',{'sessionId':sid})
@@ -208,6 +231,7 @@ def parse(argv):
  p.add_argument('--version',action='version',version=(ctl.ROOT/'VERSION').read_text().strip())
  sub=p.add_subparsers(dest='command',required=True)
  for verb in ['help','shell','desktop','version','status','versions','receipts','doctor','logs','config','credential','service','switch','rollback','plugin','phone',
+              'workspaces','models','history','search','rename','model','wait','pin','unpin','archive','unarchive',
               'list','show','cancel','approvals','approve','deny','new','send','resume']:
   a=sub.add_parser(verb)
   if verb=='doctor':a.add_argument('--network',action='store_true')
@@ -233,6 +257,24 @@ def parse(argv):
    a.add_argument('--lease')
    a.add_argument('--sid')
    a.add_argument('--confirm',action='store_true')
+  if verb=='new':a.add_argument('--workspace',help='已登记的工作区 ID')
+  if verb in ('history','wait','rename','model','pin','unpin','archive','unarchive'):a.add_argument('session')
+  if verb=='history':
+   a.add_argument('--limit',type=int,default=20)
+   a.add_argument('--through',type=int)
+   a.add_argument('--before',type=int)
+  if verb=='search':
+   a.add_argument('query')
+   a.add_argument('--offset',type=int,default=0)
+   a.add_argument('--limit',type=int,default=20)
+  if verb in ('model','rename'):a.add_argument('--seq',type=int,help='仅在当前序号相同时写入')
+  if verb=='model':
+   a.add_argument('provider')
+   a.add_argument('model')
+  if verb=='rename':a.add_argument('title')
+  if verb=='wait':
+   a.add_argument('--after',type=int,default=-1)
+   a.add_argument('--seconds',type=int,default=8)
   if verb in ('show','cancel','approvals','approve','deny','send','resume'):a.add_argument('session')
   if verb in ('approve','deny'):a.add_argument('event')
   if verb=='approve':a.add_argument('--once',action='store_true',required=True)
@@ -290,7 +332,34 @@ def execute(a):
   flag=c.rpc('credentials/describe',{'refs':['DEEPSEEK_API_KEY']})
   return {'configured':flag['DEEPSEEK_API_KEY']['configured'] is True}
  if v=='phone':return phone(c,a)
- if v=='list':return [{k:s.get(k) for k in ['sessionId','running','agentAvailable','updatedAt']} for s in c.sessions()]
+ if v=='list':
+  rows=[]
+  for s in c.sessions():
+   label=(s.get('projections') or {}).get('values',{}).get('title') or s.get('title','')
+   if isinstance(label,dict):label=label.get('title','')
+   rows.append(dict({k:s.get(k) for k in ['sessionId','running','agentAvailable','updatedAt']},title=label if isinstance(label,str) else ''))
+  return rows
+ if v in ('models','workspaces'):return c.rpc('rez/mode',{'action':'catalog' if v=='models' else v})
+ if v=='history':return c.history(a.session,a.limit,a.through,a.before)
+ if v=='search':
+  if a.offset<0 or not 1<=a.limit<=40 or not 1<=len(a.query.strip())<=500:raise Refused('请核对关键词和分页范围。')
+  return c.rpc('rez/mode',{'action':'search','query':a.query,'offset':a.offset,'count':a.limit})
+ if v=='wait':
+  if a.after < -1 or not 1<=a.seconds<=10:raise Refused('等待时间为 1 至 10 秒。')
+  result=c.rpc('wait',{'sessionId':a.session,'afterSeq':a.after,'timeoutMs':a.seconds*1000,'maxMessages':1})
+  state=result['state']
+  return {'session':a.session,'seq':state['cursor'],'reason':result['reason'],'running':state['running'],'pending':bool(state.get('pendingInput'))}
+ if v in ('model','rename','archive','unarchive','pin','unpin'):
+  if not c.guarded:raise Refused('请先切换到配套 Host。')
+  if v in ('model','rename'):
+   state=c.inspect(a.session)
+   if state['busy'] or state['child'] or (a.seq is not None and a.seq!=state['seq']):raise Refused('会话忙或已变化，请重新核对。')
+   op={'sid':a.session,'seq':state['seq']}
+   if v=='model':op.update(action='select-model',provider=a.provider,model=a.model)
+   else:op.update(action='rename',title=a.title)
+   return c.rpc('rez/mode',op)
+  if v=='archive' and c.inspect(a.session)['busy']:raise Refused('会话忙，未归档。')
+  return c.rpc('workspace/'+v+'Session',{'request':{'sessionId':a.session}}) or {'session':a.session,'done':True}
  if v=='show':return c.inspect(a.session)
  if v=='cancel':
   if not c.rpc('state',{'sessionId':a.session})['running']:raise Refused('没有正在运行的任务。')
@@ -299,7 +368,7 @@ def execute(a):
   return c.approval(a.session,getattr(a,'event',None),{'approve':'allowed-once','deny':'rejected'}.get(v))
  print('request_id='+a.request_id,file=sys.stderr,flush=True)
  prompt=input('新指令 > ') if sys.stdin.isatty() else sys.stdin.read()
- return c.submit(v,getattr(a,'session',None),prompt,a.request_id,getattr(a,'checked',False),ctl.DATA/'workspace')
+ return c.submit(v,getattr(a,'session',None),prompt,a.request_id,getattr(a,'checked',False),ctl.DATA/'workspace',getattr(a,'workspace',None))
 
 def output(args):
  value=execute(args)

@@ -25,7 +25,7 @@ CONF=HOME/'.config'/APP
 STATE=HOME/'.local/state'/APP
 RUNTIME=Path(os.environ.get('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid())))/APP
 PLUGINS=('private-entry','direct-outbound')
-FIELDS={'private-entry':('private_https_root','approved_host','links'),'direct-outbound':('interface',)}
+FIELDS={'private-entry':('private_https_root','approved_host','links','p2p'),'direct-outbound':('interface',)}
 class Refused(Exception):pass
 
 def jsonfile(path, default=None):
@@ -385,7 +385,13 @@ def plugin_op(pid,action,connect,value=None,confirm=False):
                 obj={'enabled':False,'interface':value}
             else:
                 from urllib.parse import urlsplit
-                if value.startswith('relay://'):
+                if value.startswith('p2p://'):
+                    obj=safe_plugin_config(pid,jsonfile(CONF/(pid+'.json'),{'links':'both'}))
+                    if obj.get('links','https') not in ('all','both','relay','lan'):
+                        raise Refused('请先启用局域网。')
+                    value=value[6:]
+                    obj.update(enabled=True,p2p=value if value in ('off','direct') else 'https://'+value)
+                elif value.startswith('relay://'):
                     dest='https://'+value[8:]
                     obj={'enabled':True,'links':'relay','private_https_root':dest,'approved_host':urlsplit(dest).netloc}
                 else:obj={'enabled':True,'links':value} if value in ('lan','bluetooth','both') else {'enabled':True,'private_https_root':value,'approved_host':urlsplit(value).netloc}
@@ -393,6 +399,7 @@ def plugin_op(pid,action,connect,value=None,confirm=False):
             obj['enabled']=False
             previous=safe_plugin_config(pid,jsonfile(CONF/(pid+'.json'),{}))
             if 'release' in previous:obj['release']=previous['release']
+            if pid=='private-entry' and 'p2p' in previous:obj.setdefault('p2p',previous['p2p'])
         elif action=='disable':
             try:obj=dict(safe_plugin_config(pid,jsonfile(CONF/(pid+'.json'),{})),enabled=False)
             except (ValueError,Refused):obj={'enabled':False}

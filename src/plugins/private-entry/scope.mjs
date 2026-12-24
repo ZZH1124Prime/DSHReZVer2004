@@ -27,10 +27,21 @@ function hostId(){
   }
   return identity
 }
+// QUIC is a transport, never a second login authority. A device binds its
+// public transport key through an existing verified private session only.
+let transport,review=()=>{}
+export function advertiseP2p(info,revalidate){
+  transport=info;review=revalidate||(()=>{})
+}
+export function p2pMember(key){
+  if(!transport||!key)return
+  for(const [id,row] of directory().entries)if(row.quic===key&&row.login)return {id,login:row.login}
+}
 function capabilities(d){
   const canTakeover=permitted(d.device)
   if(canTakeover&&!d.challenge)d.challenge=randomUUID()
-  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,maxDevices:limits.devices,retries:limits.retries,features:['completion-v1','search-v1','summary-v1','attachments-v1','installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','providers-v1','model','title'],
+  return {hostId:hostId(),hostName:hostname().split('.')[0].slice(0,64),deviceId:d.device,version:2,maxDevices:limits.devices,retries:limits.retries,features:[...(transport?['p2p-v1']:[]),'quality-v1','completion-v1','search-v1','summary-v1','attachments-v1','installation-v1','password-v1','chat','chat.create','workspace-v1','page','history-v1','follow','approval.once','approval.receipt','takeover.device','providers-v1','model','title'],
+    ...(transport?{p2p:{...transport,client:directory().entries.get(d.device)?.quic||''}}:{}),
     ...(process.env.DSHREZ_LINKS?{transport:{version:1,mode:process.env.DSHREZ_LINKS}}:{}),
     ...(process.env.DSHREZ_RELAY?{relay:process.env.DSHREZ_RELAY}:{}),
     canTakeover,challenge:canTakeover?d.challenge:undefined}
@@ -75,7 +86,7 @@ export function pair(login){
     requireThat(devices.size<512)
     d={visible:new Set(),issued:new Set(),connections:new Set(),streams:new Map(),receipts:new Map(),counter:0,opens:0,reset:0,last:Date.now(),grants:0,window:0}
     requireThat(uuid(login.device.id))
-    d.device=login.device.id
+    d.device=login.device.id;d.login=key
     devices.set(key,d)
   }
   requireThat(d.device===login.device.id)
@@ -107,9 +118,12 @@ export function guard(agent,setting=false){
   requireThat(Date.now()>=maintenanceUntil)
   const op=inCall.getStore()
   if(!op)return false
-  requireThat(!op.signal.aborted&&!op.peer.signal.aborted&&!op.d.revoked&&op.sid===String(agent.id))
+  requireThat(!op.signal.aborted&&!op.peer.signal.aborted&&op.sid===String(agent.id))
+  if(op.console)requireThat(setting&&local.has(op.peer)&&op.peer.principal.kind==='owner'&&
+      ![...devices.values()].some(d=>current(d)?.sid===op.sid))
+  else requireThat(!op.d.revoked)
   if(op.id)requireThat(active(op.d,op.sid,op.id))
-  if(setting)requireThat(op.id&&Date.now()<op.until&&agent.status==='idle'&&
+  if(setting)requireThat((op.console||op.id)&&Date.now()<op.until&&agent.status==='idle'&&
     agent.session.seq-1===op.seq&&!agent.inbox.nextTurn.length&&!agent.inbox.nextStep.length)
   return true
 }
@@ -271,7 +285,7 @@ function directory(){
   return policy={...raw,entries:new Map(raw.entries)}
 }
 function persist(next){
-  publish(policyFile(),JSON.stringify({...next,entries:[...next.entries]}),()=>{policy=next})
+  publish(policyFile(),JSON.stringify({...next,entries:[...next.entries]}),()=>{policy=next;review()})
 }
 function change(fn){
   const current=directory(),entries=new Map(current.entries)
@@ -442,12 +456,11 @@ function workspaces(gateway,rows){
   }
   return {items,selected:current??recent}
 }
-async function mode(a,d,call,peer,signal,gateway){
-  const {action,sid,id}=a
-  if(action==='capabilities'){requireThat(shape(a,'action'));return capabilities(d)}
+async function browse(a,call,gateway,live){
+  const {action}=a
   if(action==='search'){
     requireThat(shape(a,'action','query','offset','count')&&typeof a.query==='string'&&a.query.length<=500&&
-      a.query.trim()&&!a.query.includes('\0')&&integer(a.offset)&&a.offset>=0&&integer(a.count)&&a.count>0&&a.count<=40&&!current(d))
+      a.query.trim()&&!a.query.includes('\0')&&integer(a.offset)&&a.offset>=0&&integer(a.count)&&a.count>0&&a.count<=40&&live())
     const query=a.query.trim(),needle=query.toLowerCase()
     // Mirror the native sidebar: title/workspace matches precede authorized
     // message excerpts. Do not enable a disabled DSH index or load its journals.
@@ -478,9 +491,46 @@ async function mode(a,d,call,peer,signal,gateway){
         order.set(hit.sessionId,row)
       }
     }catch{titleOnly=true}
-    requireThat(!signal.aborted&&!peer.signal.aborted&&!d.revoked&&!current(d))
+    requireThat(live())
     return {items:Array.from(order.values()).slice(a.offset,a.offset+a.count),more:order.size>a.offset+a.count,titleOnly,capped}
   }
+  if(action==='workspaces'){
+    requireThat(shape(a,'action')&&live())
+    const {items,selected}=workspaces(gateway,(await call('session/list',{_request:{}})).items)
+    return {selected:selected?.id??'',items:items.map(w=>({id:w.id,title:String(w.title??'').slice(0,100)}))}
+  }
+}
+// Only a local owner may use these RPCs. Mobile dispatch never enters here.
+// The model selector uses the same atomic sequenced mutation and suppresses
+// changes to the global default just as the per-session mobile selector does.
+async function consoleAction(a,call,gateway,peer,signal){
+  const live=()=>!signal.aborted&&!peer.signal.aborted&&local.has(peer)
+  if(a.action==='search'||a.action==='workspaces')return browse(a,call,gateway,live)
+  if(a.action==='catalog'){
+    requireThat(shape(a,'action'))
+    const {providers}=await book(call,option)
+    return {providers}
+  }
+  const {sid,seq}=a,model=a.action==='select-model'
+  requireThat(validId(sid)&&integer(seq)&&seq>=0)
+  if(model){
+    requireThat(shape(a,'action','sid','seq','model','provider')&&eligible(a.provider,a.model))
+    requireThat((await catalog(call)).some(m=>m.model===a.model&&m.provider===a.provider))
+  }else requireThat(shape(a,'action','sid','seq','title')&&typeof a.title==='string'&&a.title.trim()===a.title&&
+      a.title.length>=1&&a.title.length<=120&&!/[\p{Cc}\p{Cf}]/u.test(a.title))
+  const row=(await call('session/list',{_request:{}})).items.find(r=>r.sessionId===sid)
+  requireThat(live()&&row&&!row.running&&!row.parentSessionId)
+  const args=model?{sessionId:sid,provider:a.provider,model:a.model}:{sessionId:sid,title:a.title}
+  await inCall.run({console:true,peer,signal,sid,seq,until:Date.now()+8000},
+    ()=>call(model?'session/selectModel':'session/rename',{request:args}))
+  const after=await snapshot(call,sid)
+  const applied=model?after.selected===option(a.provider,a.model):after.title===a.title
+  return {sid,seq:after.seq,applied}
+}
+async function mode(a,d,call,peer,signal,gateway){
+  const {action,sid,id}=a
+  if(action==='capabilities'){requireThat(shape(a,'action'));return capabilities(d)}
+  if(action==='search'||action==='workspaces')return browse(a,call,gateway,()=>!signal.aborted&&!peer.signal.aborted&&!d.revoked&&!current(d))
   if(action==='draft-models'){
     requireThat(shape(a,'action')&&permitted(d.device)&&!current(d))
     const {providers}=await book(call,option)
@@ -498,6 +548,21 @@ async function mode(a,d,call,peer,signal,gateway){
       const meta=await gateway.ctx.get('llm').resolveModelInfo(selected.provider,selected.model)
       return meta.inputModalities?.includes('image')===true
     })
+  }
+  if(action==='quality'){
+    requireThat(shape(a,'action')&&admit(d.device)&&!d.revoked)
+    if(Date.now()<(d.measureAfter||0))return {busy:true}
+    d.measureAfter=Date.now()+15000
+    return {sample:'.'.repeat(8192)}
+  }
+  if(action==='p2p-bind'){
+    requireThat(transport&&shape(a,'action','server','client')&&a.server===transport.server&&
+      !d.revoked&&!rotating&&admit(d.device)&&typeof a.client==='string'&&/^[a-f0-9]{64}$/.test(a.client)&&
+      a.client!==a.server&&typeof d.login==='string'&&/^[A-Za-z0-9_-]{43}$/.test(d.login))
+    const row=directory().entries.get(d.device),bound=p2pMember(a.client)
+    requireThat((!row.quic||row.quic===a.client)&&(!bound||bound.id===d.device))
+    if(!bound||row.login!==d.login)change(rows=>rows.set(d.device,{...row,quic:a.client,login:d.login}))
+    return {server:transport.server,client:a.client}
   }
   if(action==='installation'){
     // This opaque, per-host value never grants access or renews a credential.
@@ -519,11 +584,6 @@ async function mode(a,d,call,peer,signal,gateway){
     for(const [key,peer] of devices)if(retired.includes(peer.device))revoke(key)
     if(!permitted(d.device))end(d)
     return {done:true}
-  }
-  if(action==='workspaces'){
-    requireThat(shape(a,'action')&&!current(d))
-    const {items,selected}=workspaces(gateway,(await call('session/list',{_request:{}})).items)
-    return {selected:selected?.id??'',items:items.map(w=>({id:w.id,title:String(w.title??'').slice(0,100)}))}
   }
   if(action==='new'||action==='lookup'){
     requireThat((shape(a,'action','id')||action==='new'&&shape(a,'action','id','workspaceId')&&
@@ -728,6 +788,14 @@ export async function rpc(gateway,endpoint,payload,signal,peer,invoke){
     const d=phones.get(peer)
     if(!d){
       requireThat(local.has(peer)&&peer.principal.kind==='owner'&&shape(payload,'args'))
+      if(['search','workspaces','catalog','select-model','rename'].includes(payload.args.action)){
+        const call=async(method,args)=>{
+          const result=await invoke(method,{args})
+          requireThat(result.ok)
+          return result.value
+        }
+        return ok(await consoleAction(payload.args,call,gateway,peer,signal))
+      }
       return ok(await localControl(payload.args))
     }
     limit(d)

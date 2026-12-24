@@ -91,6 +91,15 @@ public class SpaceSmoke {
             originals.add(h.state);
         }
         check(exits==2);
+        for(int i=0;i<count;i++){
+            String link=Pages.Budget.identity(originals.get(i));
+            dir.rememberQuality(keys.get(i),link,50+i,0.12+i);
+            dir.rememberQuality(keys.get(i),link+"wrong",999,99.0);
+        }
+        for(DeviceSpace.Row row:reboot().rows(10000)){
+            int i=keys.indexOf(row.key);check(row.lastMs==50+i&&row.lastRate==0.12+i);
+        }
+        System.out.println("PASS previous presentation sample retained for 7 distinct host/device/path identities");
         check(dir.rows(10000).size()==count&&dir.rows(10000).get(3).unsettled);
         dir.activate(keys.get(0),false,false);
         try{first.save();throw new AssertionError();}catch(Host.Failure stale){}
